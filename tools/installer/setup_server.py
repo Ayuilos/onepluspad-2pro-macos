@@ -3,6 +3,7 @@
 message a line (the interface holds every text; this side sends identifiers and numbers), joins Wi-Fi with erhai-net and
 runs the transaction chosen (tablet.TabletInstaller). The log is kept in memory and copied to
 EFI/erhai-installer/install.log once the ESP can be written."""
+import collections
 import contextlib
 import io
 import json
@@ -31,6 +32,8 @@ NOMINAL_BYTES = dict(check=64 << 20, partition=1 << 30, download=13 * GIB, assem
 UPDATE_DOWNLOAD_BYTES = 2 * GIB
 WRITE_RATE = 300e6
 DOWNLOAD_RATE = 20e6
+# Sliding window so an early slow phase does not skew the displayed speed and ETA.
+RATE_WINDOW = 10
 REBOOT_SECONDS = 10
 
 
@@ -60,6 +63,7 @@ class Progress:
         self.done = {name: 0 for name in self.steps}
         self.total = {name: totals.get(name, NOMINAL_BYTES.get(name, 1 << 20)) for name in self.steps}
         self.started = {}
+        self.samples = {}
         self.shown = 0
 
     def activate(self, name):
@@ -70,8 +74,10 @@ class Progress:
             if self.state[earlier] != 'done':
                 self.state[earlier] = 'done'
                 self.done[earlier] = self.total[earlier]
+        now = time.monotonic()
         self.state[name] = 'active'
-        self.started.setdefault(name, (time.monotonic(), self.done[name]))
+        self.started.setdefault(name, (now, self.done[name]))
+        self.samples.setdefault(name, collections.deque([(now, self.done[name])]))
 
     def update(self, name, done, total):
         if name not in self.state:
@@ -81,6 +87,13 @@ class Progress:
         if total:
             self.total[name] = total
         self.done[name] = min(done, self.total[name])
+        now = time.monotonic()
+        samples = self.samples[name]
+        if not samples or self.done[name] > samples[-1][1]:
+            samples.append((now, self.done[name]))
+        cutoff = now - RATE_WINDOW
+        while len(samples) > 2 and samples[1][0] <= cutoff:
+            samples.popleft()
 
     def finish(self):
         for name in self.steps:
@@ -88,6 +101,13 @@ class Progress:
             self.done[name] = self.total[name]
 
     def rate(self, name):
+        samples = self.samples.get(name)
+        if samples and len(samples) >= 2:
+            old_t, old_done = samples[0]
+            new_t, new_done = samples[-1]
+            span = new_t - old_t
+            if span > 2 and new_done > old_done:
+                return (new_done - old_done) / span
         if name in self.started:
             start, base = self.started[name]
             elapsed = time.monotonic() - start

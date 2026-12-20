@@ -157,7 +157,8 @@ def _get(url, destination, progress, sha256=None):
     digest = hashlib.sha256()
     with (open(url, 'rb') if not re.match(r'https?://', str(url)) else urllib.request.urlopen(url, timeout=120)) as stream, \
             open(destination, 'wb') as out:
-        while block := stream.read(4 * MIB):
+        # Smaller than 4 MiB so slow links report progress instead of stalling at 0.
+        while block := stream.read(256 << 10):
             out.write(block)
             digest.update(block)
             progress.add(len(block))

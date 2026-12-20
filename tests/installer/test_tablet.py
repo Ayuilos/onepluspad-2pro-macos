@@ -870,6 +870,41 @@ class Protocol(unittest.TestCase):
         for line in sent:
             self.check(line)
 
+    def test_progress_rate_reflects_recent_throughput_after_slow_start(self):
+        now = [100.0]
+        total = 13 << 30
+        real_monotonic = setup.time.monotonic
+        setup.time.monotonic = lambda: now[0]
+        try:
+            progress = setup.Progress(('download',), {'download': total})
+            progress.activate('download')
+            now[0] += 600.0
+            progress.update('download', 25 << 20, total)
+            done = 25 << 20
+            for _ in range(10):
+                now[0] += 1.0
+                done += 40 * 1000 * 1000
+                progress.update('download', done, total)
+            rate = progress.rate('download')
+            self.assertGreaterEqual(rate, 30e6)
+            self.assertLessEqual(rate, 50e6)
+        finally:
+            setup.time.monotonic = real_monotonic
+
+    def test_get_reports_progress_in_chunks_smaller_than_4_mib(self):
+        import runpy
+        assembly = runpy.run_path(str(REPO / 'tools/build-support/tablet.py'))
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / 'src.bin'
+            dst = Path(folder) / 'dst.bin'
+            src.write_bytes(b'x' * (1 << 20))
+            reports = []
+            prog = assembly['Progress'](lambda step, done, total: reports.append(done), 'download', 1 << 20)
+            assembly['_get'](src, dst, prog)
+            self.assertEqual(dst.read_bytes(), src.read_bytes())
+            # Initial 0 plus at least 4 chunk reports for 1 MiB.
+            self.assertGreaterEqual(len(reports) - 1, 4)
+
 
 
 if __name__ == '__main__':
