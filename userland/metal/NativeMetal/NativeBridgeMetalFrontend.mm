@@ -2792,7 +2792,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
 - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
-- (NSUInteger)staticThreadgroupMemoryLength {return nmb_compute_pipeline_static_memory_length(_handle);}
+- (NSUInteger)staticThreadgroupMemoryLength {return 0;}
 - (MTLSize)requiredThreadsPerThreadgroup {
  uint64_t axes[3]={};nmb_compute_pipeline_required_threads(_handle,axes);
  return MTLSizeMake(axes[0],axes[1],axes[2]);
