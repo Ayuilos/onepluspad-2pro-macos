@@ -2540,7 +2540,7 @@ grep -q '^test result: ok\. [1-9]' "$OUT/log" || exit 1
 '''
 
 # metal2vulkan's tests of a format 2.2 metallib, a buffer bound as a reference to an array of structs, a raster order group on a color
-# read, and a texture slot sampled through an argument buffer's sampler, on the patched pin.
+# read, a texture slot sampled through an argument buffer's sampler, and a thread-local global of the thread address space, on the patched pin.
 [[test]]
 name = "metal-library-compat"
 paths = [
@@ -2548,6 +2548,7 @@ paths = [
   "userland/metal/patches/struct-array-reference.patch",
   "userland/metal/patches/color-raster-order-groups-take-the-fetch-order.patch",
   "userland/metal/patches/slot-textures-through-argument-samplers.patch",
+  "userland/metal/patches/thread-local-globals.patch",
   "userland/metal/patches/series",
   "pins/metal2vulkan.lock.toml",
 ]
@@ -2568,7 +2569,10 @@ RUSTC_WRAPPER= CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_TARGET_DIR="$
   format_2_2 a_reference_to_an_array_of_structs engine_struct_array_reference \
   a_group_on_a_color_input_takes_the_fetch_s_order \
   a_slot_texture_samples_through_an_argument_buffer_sampler \
-  the_binder_writes_the_slot_and_the_argument_samplers | tee "$OUT/log"
+  the_binder_writes_the_slot_and_the_argument_samplers \
+  bitcode::tests::unknown_and_unsupported_records_are_typed \
+  engine_thread_local --nocapture 2>&1 | tee "$OUT/log"
+! grep -q 'SKIPPED:' "$OUT/log" || exit 1
 # Both crates ran tests: a filter that matches none passes.
 [ "$(grep -c '^test result: ok\. [1-9]' "$OUT/log")" -eq 2 ] || exit 1
 '''

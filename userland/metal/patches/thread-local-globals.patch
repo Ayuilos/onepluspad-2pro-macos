@@ -1,0 +1,565 @@
+SPDX-License-Identifier: MIT
+SPDX-FileCopyrightText: Copyright (c) 2026 Anees Iqbal
+Origin: https://github.com/steelbrain/metal2vulkan 0daff516413f1d7b3f27dc241ea7b65ed371e4ca
+Origin: https://github.com/steelbrain/metal2vulkan 06c17330c9a6de33257789584413bd0e9dd40ebd
+Author: Anees Iqbal, 2026-12-03
+
+Translator: a thread-local global of the thread address space is each thread's own, from its initializer.
+
+Ports upstream commits 06c17330c9a6 and 0daff516413f onto the pinned 46e7cc96 translator stack
+(adapting to 0-arg not_lowered()/refuse(), SpecKey::LocalSize/FlatLocalSize and
+PushField::DispatchRegion in engine_thread_local, excluding thread-local globals from
+main-optimizations' shared read-only large_indexed constant-blob heuristic, and bumping
+cache::SEMANTICS_VERSION from 0x8004_0000 | 2144 to 0x8004_0000 | 2145 so persisted shader
+caches invalidate cleanly).
+
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index 5ce9cea..6167b1f 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -3157,6 +3157,7 @@ fn fc_global_as(
+         constant,
+         init,
+         externally_initialized,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::External,
+@@ -3272,6 +3273,7 @@ fn sampler_global(b: &mut ModuleBuilder, words: &[u64]) -> GlobalId {
+         constant: true,
+         init: Some(init),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+@@ -4682,6 +4684,7 @@ fn kernel_with_constants(
+             constant: true,
+             init: Some(undef),
+             externally_initialized: true,
++            thread_local: false,
+             visibility: Default::default(),
+             unnamed_addr: Default::default(),
+             linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan-air/src/bitcode/module.rs b/crates/metal2vulkan-air/src/bitcode/module.rs
+index 1755298..0ced14a 100644
+--- a/crates/metal2vulkan-air/src/bitcode/module.rs
++++ b/crates/metal2vulkan-air/src/bitcode/module.rs
+@@ -611,8 +611,10 @@ impl<'a> ModuleDecoder<'a> {
+         let align = align(op(4)?).ok_or_else(|| s.malformed(MODULE_BLOCK, C))?;
+         let section = self.section(s, C, op(5)?)?;
+         let opt = |i: usize| s.ops().get(base + i).copied().unwrap_or(0);
+-        // Thread-local storage and comdats are rejected at decode.
+-        if opt(7) != 0 || opt(11) != 0 {
++        // Thread-local storage is read only in the thread space, where Metal gives each thread
++        // an object of its own; elsewhere, and comdats, are rejected at decode.
++        let thread_local = opt(7) != 0;
++        if (thread_local && space != AddrSpace::Thread) || opt(11) != 0 {
+             return Err(s.unsupported(Feature::ModuleRecord { code: C }));
+         }
+         let global = Global {
+@@ -622,6 +624,7 @@ impl<'a> ModuleDecoder<'a> {
+             constant: flags & 1 != 0,
+             init: None,
+             externally_initialized: opt(9) != 0,
++            thread_local,
+             linkage,
+             visibility: visibility(linkage, opt(6)),
+             unnamed_addr: unnamed_addr(opt(8)),
+diff --git a/crates/metal2vulkan-air/src/bitcode/tests.rs b/crates/metal2vulkan-air/src/bitcode/tests.rs
+index a1af3bd..2c8ad1c 100644
+--- a/crates/metal2vulkan-air/src/bitcode/tests.rs
++++ b/crates/metal2vulkan-air/src/bitcode/tests.rs
+@@ -547,12 +547,20 @@ fn unknown_and_unsupported_records_are_typed() {
+         bitcode_kind(&e),
+         Some(&BitcodeError::UnknownBlock { block: 60 })
+     );
+-    // A thread-local global.
+-    let e = with_body(|w| w.unabbrev(7, &[0, 1, 0, 2, 0, 0, 0, 0, 0, 1])).unwrap_err();
++    // A thread-local global outside the thread address space (flags 14: explicit type,
++    // threadgroup): Metal gives a thread-local global meaning only in the thread space.
++    let e = with_body(|w| w.unabbrev(7, &[0, 1, 0, 14, 0, 0, 0, 0, 0, 1])).unwrap_err();
+     assert_eq!(
+         unsupported_feature(&e),
+         Some(&Feature::ModuleRecord { code: 7 })
+     );
++    // A thread-local global of the thread address space is read: each thread's own object.
++    let t = with_body(|w| w.unabbrev(7, &[0, 1, 0, 2, 0, 0, 0, 0, 0, 1])).unwrap();
++    let thread_locals = t.parts.globals.values().filter(|g| g.thread_local);
++    assert_eq!(
++        thread_locals.map(|g| g.space).collect::<Vec<_>>(),
++        [crate::ir::AddrSpace::Thread]
++    );
+     // A calling convention other than C or fast.
+     let e = with_body(|w| w.unabbrev(8, &[1, 1, 4, 9, 1, 0, 0, 0, 0])).unwrap_err();
+     assert_eq!(
+diff --git a/crates/metal2vulkan-air/src/canon/dynamic_tests.rs b/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
+index d79d130..0e4d823 100644
+--- a/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/dynamic_tests.rs
+@@ -107,6 +107,7 @@ fn variable(m: &mut ModuleBuilder, name: &str, ty: TypeId, init: Option<ConstId>
+         constant: init.is_some(),
+         init,
+         externally_initialized: false,
++        thread_local: false,
+         linkage: Linkage::External,
+         visibility: Visibility::Default,
+         unnamed_addr: Default::default(),
+@@ -182,6 +183,7 @@ fn flat_table(m: &mut ModuleBuilder, imports: &[Item]) {
+         constant: false,
+         init: Some(init),
+         externally_initialized: false,
++        thread_local: false,
+         linkage: Linkage::External,
+         visibility: Visibility::Hidden,
+         unnamed_addr: Default::default(),
+diff --git a/crates/metal2vulkan-air/src/canon/link_tests.rs b/crates/metal2vulkan-air/src/canon/link_tests.rs
+index 70b9c63..781db91 100644
+--- a/crates/metal2vulkan-air/src/canon/link_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/link_tests.rs
+@@ -169,6 +169,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
+         constant: true,
+         init: Some(init),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+@@ -498,6 +499,7 @@ fn constant_callee() -> LinkedCode {
+         constant: false,
+         init: Some(undef),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan-air/src/canon/sccp_tests.rs b/crates/metal2vulkan-air/src/canon/sccp_tests.rs
+index 81023c5..c88c9fa 100644
+--- a/crates/metal2vulkan-air/src/canon/sccp_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/sccp_tests.rs
+@@ -217,6 +217,7 @@ impl Fixture {
+                 constant: true,
+                 init: Some(undef),
+                 externally_initialized: true,
++                thread_local: false,
+                 linkage: Linkage::LinkOnceOdr,
+                 align: None,
+                 section: Some(Section::FcInitializer),
+@@ -242,6 +243,7 @@ impl Fixture {
+             constant: true,
+             init: Some(two),
+             externally_initialized: false,
++            thread_local: false,
+             linkage: Linkage::Internal,
+             align: None,
+             section: None,
+diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
+index daf818d..05362ed 100644
+--- a/crates/metal2vulkan-air/src/canon/tests.rs
++++ b/crates/metal2vulkan-air/src/canon/tests.rs
+@@ -109,6 +109,7 @@ pub(super) fn fc_global(m: &mut ModuleBuilder, name: &str, ty: TypeId) -> Global
+         constant: true,
+         init: Some(undef),
+         externally_initialized: true,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::LinkOnceOdr,
+@@ -1674,6 +1675,7 @@ fn static_initializers_run_in_global_ctors_order() {
+             constant: false,
+             init: Some(list),
+             externally_initialized: false,
++            thread_local: false,
+             visibility: Default::default(),
+             unnamed_addr: Default::default(),
+             linkage: Linkage::Appending,
+@@ -2447,6 +2449,7 @@ fn constant_global(
+         constant: true,
+         init: Some(init),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan-air/src/canon/tests/aggregates.rs b/crates/metal2vulkan-air/src/canon/tests/aggregates.rs
+index f4a93f2..8926953 100644
+--- a/crates/metal2vulkan-air/src/canon/tests/aggregates.rs
++++ b/crates/metal2vulkan-air/src/canon/tests/aggregates.rs
+@@ -69,6 +69,7 @@ fn moved(how: Move) -> Entry {
+         constant: false,
+         init: Some(tg_undef),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan-air/src/canon/tests/constant_fields.rs b/crates/metal2vulkan-air/src/canon/tests/constant_fields.rs
+index 7230c5d..9eaf978 100644
+--- a/crates/metal2vulkan-air/src/canon/tests/constant_fields.rs
++++ b/crates/metal2vulkan-air/src/canon/tests/constant_fields.rs
+@@ -45,6 +45,7 @@ fn configured(
+         constant: false,
+         init: Some(zero),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan-air/src/canon/tests/sampler_tables.rs b/crates/metal2vulkan-air/src/canon/tests/sampler_tables.rs
+index 65d82f6..f792b21 100644
+--- a/crates/metal2vulkan-air/src/canon/tests/sampler_tables.rs
++++ b/crates/metal2vulkan-air/src/canon/tests/sampler_tables.rs
+@@ -38,6 +38,7 @@ fn table_kernel(elements: &[Element]) -> Result<Entry, Error> {
+             constant: true,
+             init: Some(init),
+             externally_initialized: false,
++            thread_local: false,
+             visibility: Default::default(),
+             unnamed_addr: Default::default(),
+             linkage: Linkage::Internal,
+@@ -71,6 +72,7 @@ fn table_kernel(elements: &[Element]) -> Result<Entry, Error> {
+         constant: true,
+         init: Some(init),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan-air/src/ir/build.rs b/crates/metal2vulkan-air/src/ir/build.rs
+index 662e4dc..adef6c9 100644
+--- a/crates/metal2vulkan-air/src/ir/build.rs
++++ b/crates/metal2vulkan-air/src/ir/build.rs
+@@ -167,6 +167,7 @@ impl ModuleBuilder {
+             constant: false,
+             init,
+             externally_initialized: false,
++            thread_local: false,
+             linkage: if init.is_some() {
+                 Linkage::Internal
+             } else {
+diff --git a/crates/metal2vulkan-air/src/ir/module.rs b/crates/metal2vulkan-air/src/ir/module.rs
+index c69f6c7..49d95a7 100644
+--- a/crates/metal2vulkan-air/src/ir/module.rs
++++ b/crates/metal2vulkan-air/src/ir/module.rs
+@@ -150,6 +150,10 @@ pub struct Global {
+     /// `externally_initialized`: the object may be given its value from outside the module
+     /// before execution starts.
+     pub externally_initialized: bool,
++    /// `thread_local`: each thread has an object of its own, which starts at the initializer, as
++    /// Metal runs a thread-local global of the thread space (the reader refuses one of any other
++    /// space).
++    pub thread_local: bool,
+     /// The linkage.
+     pub linkage: Linkage,
+     /// The visibility.
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 6e47439..2ef5130 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -61,7 +61,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2144;
++pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2145;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/local.rs b/crates/metal2vulkan/src/lower/access/local.rs
+index 66560a3..c497796 100644
+--- a/crates/metal2vulkan/src/lower/access/local.rs
++++ b/crates/metal2vulkan/src/lower/access/local.rs
+@@ -187,8 +187,8 @@ impl TypedAccess {
+     /// A contained access of a thread's own typed object (an alloca) is checked: a load past a
+     /// level reads zero and a store past one is dropped, so a store never changes an element it
+     /// does not address, as Metal's store past the array changes none of the array's. A threadgroup
+-    /// or constant object's contained access clamps each index to its level's last element
+-    /// (`memory::alloca`).
++    /// or constant object's contained access, and a thread-local global's, clamps each index to
++    /// its level's last element (`memory::alloca`).
+     pub fn checked(&self) -> bool {
+         self.clamped && matches!(self.home, Home::Alloca(_))
+     }
+@@ -1698,16 +1698,14 @@ pub fn select(
+                 Home::Arena(arena) => {
+                     LocalStrategy::Store(access(cx, arena, *ptr, Some(*val), ty, *align)?)
+                 }
+-                // A constant global in `Private` form is never written.
+-                Home::Constant(_) => return Err(refuse()),
+-                Home::Alloca(_) | Home::Shared(_) => LocalStrategy::TypedStore(typed_access(
+-                    cx,
+-                    home,
+-                    (*ptr, Some(at)),
+-                    Some(*val),
+-                    ty,
+-                    m,
+-                )?),
++                // A constant global in `Private` form is never written; a thread-local global's
++                // is its thread's own.
++                Home::Constant(i) if !const_global(cx, i)?.thread_local => {
++                    return Err(refuse())
++                }
++                Home::Alloca(_) | Home::Constant(_) | Home::Shared(_) => LocalStrategy::TypedStore(
++                    typed_access(cx, home, (*ptr, Some(at)), Some(*val), ty, m)?,
++                ),
+             }
+         }
+         _ => return Ok(None),
+diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+index f78c205..1ddc198 100644
+--- a/crates/metal2vulkan/src/memory/plan.rs
++++ b/crates/metal2vulkan/src/memory/plan.rs
+@@ -294,10 +294,12 @@ pub struct SharedPlan {
+     pub bytes: u64,
+ }
+ 
+-/// Where a program-scope constant lives.
++/// Where a program-scope constant, or a thread-local global, lives.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum ConstGlobalForm {
+-    /// A `Private` variable with its constant initializer, accessed by typed access chains.
++    /// A `Private` variable with its initializer, accessed by typed access chains: a constant's,
++    /// which nothing writes, or a thread-local global's (`Global::thread_local`), which each
++    /// thread holds and writes as its own, from the initializer, as Metal runs it.
+     Private,
+     /// At `offset` in the constant blob.
+     Blob { offset: u64 },
+@@ -1212,31 +1214,41 @@ impl Planner<'_> {
+                     AddrSpace::Threadgroup => continue,
+                     AddrSpace::Constant if self.is_static_sampler(g) => continue,
+                     AddrSpace::Constant => {}
+-                    // No corpus row has device or thread-space globals; memory has no model.
++                    // A thread-local global is each thread's own object (the reader reads one only
++                    // in the thread space).
++                    AddrSpace::Thread if global.thread_local => {}
++                    // No corpus row has device or other thread-space globals; memory has no model.
+                     _ => return Err(not_lowered()),
+                 }
+                 let Some(init) = global.init else {
+                     return Err(not_lowered());
+                 };
+                 // A pointer stored into a pointer cell is read back without its definitions,
+-                // which the typed form's access chains are read from.
+-                let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !u.write;
++                // which the typed form's access chains are read from. A thread-local global's
++                // writes are its thread's own, which its `Private` variable holds.
++                let shared = !global.thread_local && u.write;
++                let closed = !u.merged && !u.escapes && !u.stored && !u.cross_compare && !shared;
+                 // A type no typed object holds stays `Private`: selection refuses it, as before,
+                 // which only sends a typed object past the room to the blob.
+                 // Dynamically indexed tables above 4 KiB are shared read-only data.
+                 // Private storage would replicate the table in every shader invocation.
+-                let large_indexed = u.indexed
++                let large_indexed = !global.thread_local
++                    && u.indexed
+                     && self
+                         .layouts
+                         .alloc_size(global.value_ty)
+                         .ok_or_else(not_lowered)?
+                         > 4096;
+-                let form = if closed
++                let private = closed
+                     && u.typed
+                     && !large_indexed
+-                    && self.fit(global.value_ty, room, m)? != Fit::OverRoom
+-                {
++                    && self.fit(global.value_ty, room, m)? != Fit::OverRoom;
++                let form = if private {
+                     ConstGlobalForm::Private
++                } else if global.thread_local {
++                    // The blob is read-only and shared by every thread: no form for a thread's own
++                    // object.
++                    return Err(not_lowered());
+                 } else {
+                     let align = self.global_align(g, global.value_ty)?;
+                     let size = self
+@@ -2296,6 +2308,12 @@ impl Planner<'_> {
+                         Some(&i) => Repr::PrivPtr(PrivForm::Typed(i)),
+                         None => Repr::PrivPtr(PrivForm::Arena),
+                     },
++                    // A thread-local global, the one thread-space global placed: its `Private`
++                    // variable (`ConstGlobalForm::Private`).
++                    [Root::Global(g)] => match private.get(g) {
++                        Some(&i) => Repr::ConstPtr(ConstForm::Private(i)),
++                        None => Repr::PrivPtr(PrivForm::Arena),
++                    },
+                     _ => Repr::PrivPtr(PrivForm::Arena),
+                 },
+                 (_, AddrSpace::Device | AddrSpace::Constant) => {
+diff --git a/crates/metal2vulkan/src/memory/plan/tests.rs b/crates/metal2vulkan/src/memory/plan/tests.rs
+index 245a5d0..455e325 100644
+--- a/crates/metal2vulkan/src/memory/plan/tests.rs
++++ b/crates/metal2vulkan/src/memory/plan/tests.rs
+@@ -936,6 +936,7 @@ fn closed_constants_are_private_and_escaping_ones_go_to_the_blob() {
+         constant: true,
+         init: Some(init),
+         externally_initialized: false,
++        thread_local: false,
+         visibility: Default::default(),
+         unnamed_addr: Default::default(),
+         linkage: Linkage::Internal,
+diff --git a/crates/metal2vulkan/src/tests/engine_thread_local.rs b/crates/metal2vulkan/src/tests/engine_thread_local.rs
+new file mode 100644
+index 0000000..cf017f6
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_thread_local.rs
+@@ -0,0 +1,147 @@
++//! A thread-local global of the thread address space: each thread has its own object, which
++//! starts at the global's initializer in every dispatch and which the functions the thread calls
++//! reach, as Metal runs it (an Apple M3 Max, Metal toolchain 32023.922, macOS 27: a kernel that
++//! reads the global, stores `3t + 1`, crosses a threadgroup barrier and reads it again through a
++//! helper function read the initializer first and its own `3t + 1` second, in all 128 threads, in
++//! each of two dispatches of one pipeline). The translator gives it a `Private` variable with its
++//! initializer.
++
++use std::collections::BTreeMap;
++
++use crate::pipeline::interface::PushLoc;
++use crate::pipeline::sym::{Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
++use crate::pipeline::testing::{llvm_assemble, typed_module, AssembleError, Scratch};
++use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
++use crate::spirv::testing::committed_profiles;
++
++const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
++
++/// The threads of the one threadgroup the tests dispatch.
++const THREADS: u32 = 64;
++
++/// The kernel: thread `t` reads the thread-local global `@g` (initializer `init`) into `out[2t]`,
++/// stores `3t + 1` in it, crosses a threadgroup barrier, and reads it again through the helper
++/// `@readg` into `out[2t + 1]`.
++fn kernel(init: u32) -> String {
++    format!(
++        "{HEADER}@g = internal thread_local unnamed_addr global i32 {init}, align 4\n\n\
++         define void @k(ptr addrspace(1) noundef \"air-buffer-no-alias\" %0, i32 noundef %1) {{\n\
++         entry:\n\
++         \x20 %first = load volatile i32, ptr @g, align 4\n\
++         \x20 %t2 = shl i32 %1, 1\n\
++         \x20 %i0 = zext i32 %t2 to i64\n\
++         \x20 %p0 = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %i0\n\
++         \x20 store i32 %first, ptr addrspace(1) %p0, align 4\n\
++         \x20 %v = mul i32 %1, 3\n\
++         \x20 %v1 = add i32 %v, 1\n\
++         \x20 store volatile i32 %v1, ptr @g, align 4\n\
++         \x20 call void @air.wg.barrier(i32 2, i32 1)\n\
++         \x20 %again = call i32 @readg()\n\
++         \x20 %t3 = or i32 %t2, 1\n\
++         \x20 %i1 = zext i32 %t3 to i64\n\
++         \x20 %p1 = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %i1\n\
++         \x20 store i32 %again, ptr addrspace(1) %p1, align 4\n\
++         \x20 ret void\n\
++         }}\n\n\
++         define internal i32 @readg() #1 {{\n\
++         \x20 %r = load volatile i32, ptr @g, align 4\n\
++         \x20 ret i32 %r\n\
++         }}\n\n\
++         declare void @air.wg.barrier(i32, i32) #0\n\n\
++         attributes #0 = {{ convergent nounwind }}\n\
++         attributes #1 = {{ noinline nounwind }}\n\n\
++         !air.kernel = !{{!9}}\n!air.version = !{{!17}}\n!air.language_version = !{{!18}}\n\
++         !9 = !{{ptr @k, !10, !11}}\n!10 = !{{}}\n!11 = !{{!12, !13}}\n\
++         !12 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"out\"}}\n\
++         !13 = !{{i32 1, !\"air.thread_position_in_grid\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\"}}\n\
++         !17 = !{{i32 2, i32 8, i32 0}}\n!18 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n"
++    )
++}
++
++/// `text` assembled from a scratch file, or `None` (a skip) without `llvm-as`.
++fn assemble(tag: &str, text: &str) -> Option<Vec<u8>> {
++    let scratch = Scratch::new(&format!("m2v-engine-thread-local-{tag}"));
++    let path = scratch.path().join("kernel.ll");
++    std::fs::write(&path, text).expect("write");
++    match llvm_assemble(&path) {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {tag}: {why}\n{text}"),
++    }
++}
++
++/// The words the kernel leaves in its buffer, from one threadgroup of [`THREADS`] threads on
++/// `profile`, the same in either order the interpreter runs the threads in.
++fn dispatch(bc: &[u8], profile: &crate::device::DeviceProfile) -> Vec<u32> {
++    let (plan, m) = typed_module(bc, "k", profile).expect("plan");
++    let mut spec = BTreeMap::new();
++    spec.insert(SpecKey::LocalSize(Axis::X), u64::from(THREADS));
++    spec.insert(SpecKey::LocalSize(Axis::Y), 1);
++    spec.insert(SpecKey::LocalSize(Axis::Z), 1);
++    spec.insert(SpecKey::FlatLocalSize, u64::from(THREADS));
++    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
++    for f in &plan.push.fields {
++        assert!(matches!(f.loc, PushLoc::Push { .. }), "{f:?}");
++        assert!(
++            matches!(f.field, PushField::SlotBindOffset(_) | PushField::DispatchRegion),
++            "unexpected push field {f:?}"
++        );
++    }
++    let res = Resources {
++        buffers: vec![Buffer {
++            slot: Some(ResourceSlot {
++                stage: Stage::Kernel,
++                kind: ResourceKind::Buffer,
++                index: 0,
++            }),
++            address: None,
++            bytes: vec![0xab; THREADS as usize * 8],
++        }],
++        push,
++        spec,
++    };
++    let mut outs = Vec::new();
++    for order in [Order::Forward, Order::Reverse] {
++        let cfg = Config {
++            workgroups: [1, 1, 1],
++            subgroup: SubgroupSize::W32,
++            order,
++            ..Config::default()
++        };
++        let out = run(&m, &cfg, res.clone()).expect("run");
++        outs.push(
++            out.buffers[0]
++                .as_chunks::<4>()
++                .0
++                .iter()
++                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
++                .collect::<Vec<u32>>(),
++        );
++    }
++    assert_eq!(outs[0], outs[1], "order independent");
++    outs.swap_remove(0)
++}
++
++/// Metal's answer (the module docs): each thread reads the initializer, then its own `3t + 1`,
++/// in each of two dispatches, for an initializer of 0 and of 7, on every committed profile.
++#[test]
++fn a_thread_local_global_is_each_thread_s_own_from_its_initializer() {
++    for init in [0u32, 7] {
++        let Some(bc) = assemble(&format!("init-{init}"), &kernel(init)) else {
++            return;
++        };
++        let want: Vec<u32> = (0..THREADS).flat_map(|t| [init, 3 * t + 1]).collect();
++        for (name, profile) in committed_profiles().expect("profiles") {
++            for dispatch_number in 1..=2 {
++                assert_eq!(
++                    dispatch(&bc, &profile),
++                    want,
++                    "{name}, initializer {init}, dispatch {dispatch_number}"
++                );
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index 3d5291c..718051f 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -193,6 +193,7 @@ mod engine_texture_tail;
+ mod engine_texture_ulong;
+ mod engine_texture_unit_bit_test;
+ mod engine_texture_unk;
++mod engine_thread_local;
+ mod engine_tile;
+ mod engine_tiny_products;
+ mod engine_typed_clamp;

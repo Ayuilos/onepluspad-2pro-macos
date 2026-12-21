@@ -233,7 +233,10 @@ Native build inputs
   metal-purgeable-placement-arc ports UniXNU/AdrenoMetal (MIT)
   b077ca6e4ea58119f12c3a5ace4075f52132b988. The Metal patch
   metal-device-query-abi ports EnglandLobster's UniXNU/AdrenoMetal change
-  c50c839a17cfb0c6a003210a14772f7d54c27a14 (MIT). The native Turnip tree is
+  c50c839a17cfb0c6a003210a14772f7d54c27a14 (MIT). The Metal patch
+  thread-local-globals ports Anees Iqbal's steelbrain/metal2vulkan changes
+  06c17330c9a6de33257789584413bd0e9dd40ebd and
+  0daff516413f1d7b3f27dc241ea7b65ed371e4ca (MIT). The native Turnip tree is
   Mesa (MIT) 5595ee94083734fd7d065b17fe5495110f9cbfe1 from
   https://gitlab.freedesktop.org/mesa/mesa with the series in
   userland/turnip/patches (MIT, as the Mesa files). The series imports the
