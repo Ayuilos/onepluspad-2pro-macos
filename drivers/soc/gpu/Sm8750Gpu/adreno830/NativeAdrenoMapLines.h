@@ -141,46 +141,42 @@ static inline const char *NativeAdrenoVmWhyText(uint8_t why)
 }
 
 /* The detail of a refused BoMap (line gets at most NativeAdrenoMapLineBytes, NUL included). */
-static inline void NativeAdrenoMapRefusalLine(char *line,size_t size,const NativeAdrenoMapRefusal &r)
+static inline int NativeAdrenoMapRefusalLine(char *line,size_t size,const NativeAdrenoMapRefusal &r)
 {
-    if(!line || !size)return;
+    if(!line || !size)return 0;
     typedef unsigned long long u64;
     const u64 a=r.a,b=r.b,c=r.c,d=r.d;
     switch(r.why) {
-    case NativeAdrenoMapWhyNotOpen: snprintf(line,size,"BoMap refused: the connection is not open");break;
+    case NativeAdrenoMapWhyNotOpen: return snprintf(line,size,"BoMap refused: the connection is not open");
     case NativeAdrenoMapWhyRequest:
-        snprintf(line,size,"BoMap refused: the request: permissions %#llx writeback %llu shareability %llu, reserved/iova low bits %#llx",
-                 a,b,c,d);
-        break;
+        return snprintf(line,size,"BoMap refused: the request: permissions %#llx writeback %llu shareability %llu, reserved/iova low bits %#llx",
+                        a,b,c,d);
     case NativeAdrenoMapWhyHandle:
-        snprintf(line,size,"BoMap refused: handle %#llx %s",a,b?"is not ready (being made, or its release failed)":"is no live object");
-        break;
-    case NativeAdrenoMapWhyMapped: snprintf(line,size,"BoMap refused: handle %#llx is mapped already, at %#llx",a,b);break;
+        return snprintf(line,size,"BoMap refused: handle %#llx %s",a,b?"is not ready (being made, or its release failed)":"is no live object");
+    case NativeAdrenoMapWhyMapped: return snprintf(line,size,"BoMap refused: handle %#llx is mapped already, at %#llx",a,b);
     case NativeAdrenoMapWhyWindow:
-        snprintf(line,size,"BoMap refused: iova %#llx + %llu KiB ends past this connection's window %#llx-%#llx",a,b>>10,c,d);
-        break;
-    case NativeAdrenoMapWhyScanout: snprintf(line,size,"BoMap refused: the scanout asked without write (permissions %#llx)",a);break;
+        return snprintf(line,size,"BoMap refused: iova %#llx + %llu KiB ends past this connection's window %#llx-%#llx",a,b>>10,c,d);
+    case NativeAdrenoMapWhyScanout: return snprintf(line,size,"BoMap refused: the scanout asked without write (permissions %#llx)",a);
     case NativeAdrenoMapWhyVm: {
         const u64 x=r.vm.a,y=r.vm.b,z=r.vm.c;
-        char why[96];
+        char why[128];
         switch(r.vm.why) {
-        case NativeAdrenoVmWhyObjects: snprintf(why,sizeof why,"mapping records full, %llu of %llu",x,y);break;
-        case NativeAdrenoVmWhySpans: snprintf(why,sizeof why,"table ranges full, %llu needed, %llu free of %llu",x,y,z);break;
-        case NativeAdrenoVmWhyReserveObjects: snprintf(why,sizeof why,"the render server's reserve, %llu records used, %llu kept",x,y);break;
+        case NativeAdrenoVmWhyObjects: (void)snprintf(why,sizeof why,"mapping records full, %llu of %llu",x,y);break;
+        case NativeAdrenoVmWhySpans: (void)snprintf(why,sizeof why,"table ranges full, %llu needed, %llu free of %llu",x,y,z);break;
+        case NativeAdrenoVmWhyReserveObjects: (void)snprintf(why,sizeof why,"the render server's reserve, %llu records used, %llu kept",x,y);break;
         case NativeAdrenoVmWhyReserveSpans:
-            snprintf(why,sizeof why,"the render server's reserve, %llu ranges needed, %llu free, %llu kept",x,y,z);break;
-        case NativeAdrenoVmWhyOverlap: snprintf(why,sizeof why,"overlaps the mapping at %#llx",y);break;
-        case NativeAdrenoVmWhyAperture: snprintf(why,sizeof why,"outside the GPU aperture (it ends at %#llx)",z);break;
-        case NativeAdrenoVmWhyPages: snprintf(why,sizeof why,"the object's pages (span %llu, %#llx + %llu KiB)",x,y,z>>10);break;
-        case NativeAdrenoVmWhyAlias: snprintf(why,sizeof why,"physical %#llx mapped with another cache class",x);break;
-        case NativeAdrenoVmWhyHold: snprintf(why,sizeof why,"the object refused a device reference (%#llx)",x);break;
-        default: snprintf(why,sizeof why,"%s",NativeAdrenoVmWhyText(r.vm.why));break;
+            (void)snprintf(why,sizeof why,"the render server's reserve, %llu ranges needed, %llu free, %llu kept",x,y,z);break;
+        case NativeAdrenoVmWhyOverlap: (void)snprintf(why,sizeof why,"overlaps the mapping at %#llx",y);break;
+        case NativeAdrenoVmWhyAperture: (void)snprintf(why,sizeof why,"outside the GPU aperture (it ends at %#llx)",z);break;
+        case NativeAdrenoVmWhyPages: (void)snprintf(why,sizeof why,"the object's pages (span %llu, %#llx + %llu KiB)",x,y,z>>10);break;
+        case NativeAdrenoVmWhyAlias: (void)snprintf(why,sizeof why,"physical %#llx mapped with another cache class",x);break;
+        case NativeAdrenoVmWhyHold: (void)snprintf(why,sizeof why,"the object refused a device reference (%#llx)",x);break;
+        default: (void)snprintf(why,sizeof why,"%s",NativeAdrenoVmWhyText(r.vm.why));break;
         }
-        snprintf(line,size,"BoMap refused by the VM: %s%s (iova %#llx, %llu KiB in %llu ranges)",why,
-                 r.vm_captured?"":", another call's",a,b>>10,c);
-        break;
+        return snprintf(line,size,"BoMap refused by the VM: %s%s (iova %#llx, %llu KiB in %llu ranges)",why,
+                        r.vm_captured?"":", another call's",a,b>>10,c);
     }
-    default: snprintf(line,size,"BoMap refused: no reason recorded");break;
+    default: return snprintf(line,size,"BoMap refused: no reason recorded");
     }
 }
 
@@ -208,10 +204,10 @@ static inline void NativeAdrenoAllocRefusalLine(char *line,size_t size,const Nat
     case NativeAdrenoAllocWhyObjects: snprintf(line,size,"%s refused: no object slot free, %llu live of %llu",what,u64(r.a),u64(r.b));break;
     case NativeAdrenoAllocWhyMemory: {
         const char *code=NativeAdrenoReturnName(IOReturn(r.b));
-        char kept[40]="";
-        if(r.e)snprintf(kept,sizeof kept,", %llu kept for the render server",mib(r.e));
-        snprintf(line,size,"%s refused: %llu MiB: pool %llu MiB free, largest %llu%s; then no pages from XNU (%#llx%s%s)",what,mib(r.a),
-                 u64(r.c>>20),u64(r.d>>20),kept,u64(r.b),code?" ":"",code?code:"");
+        char kept[64]="";
+        if(r.e)(void)snprintf(kept,sizeof kept,", %llu kept for the render server",mib(r.e));
+        (void)snprintf(line,size,"%s refused: %llu MiB: pool %llu MiB free, largest %llu%s; then no pages from XNU (%#llx%s%s)",what,mib(r.a),
+                       u64(r.c>>20),u64(r.d>>20),kept,u64(r.b),code?" ":"",code?code:"");
         break;
     }
     case NativeAdrenoAllocWhyWriteCombine:
@@ -266,19 +262,19 @@ static inline int NativeAdrenoSubmitRefusalLine(char *line,size_t size,const Nat
             return snprintf(line,size,"submit refused: %s: %s (%u buffers)",what,status,r.count);
         }
     }
-    char mapping[48],tail[56]="";
+    char mapping[48],tail[80]="";
     if(r.why==NativeAdrenoSubmitWhyRange || (r.mapped && r.mapped_bytes))
         snprintf(mapping,sizeof mapping,"mapped %#llx+%#llx",u64(r.mapped),u64(r.mapped_bytes));
     else snprintf(mapping,sizeof mapping,"%s",r.why==NativeAdrenoSubmitWhyBytes?"mapping not looked up":"not mapped");
     switch(r.why) {
-    case NativeAdrenoSubmitWhyHandle: snprintf(tail,sizeof tail,", no live object, next handle %#llx",u64(r.a));break;
+    case NativeAdrenoSubmitWhyHandle: (void)snprintf(tail,sizeof tail,", no live object, next handle %#llx",u64(r.a));break;
     case NativeAdrenoSubmitWhyNotMapped:
-        if(r.b)snprintf(tail,sizeof tail,", VM mapping %#llx: %s",u64(r.b),status);
-        else snprintf(tail,sizeof tail,", object of %llu KiB",u64(r.mapped_bytes>>10));
+        if(r.b)(void)snprintf(tail,sizeof tail,", VM mapping %#llx: %s",u64(r.b),status);
+        else (void)snprintf(tail,sizeof tail,", object of %llu KiB",u64(r.mapped_bytes>>10));
         break;
-    case NativeAdrenoSubmitWhyRange: snprintf(tail,sizeof tail,", permissions %#llx",u64(r.a));break;
+    case NativeAdrenoSubmitWhyRange: (void)snprintf(tail,sizeof tail,", permissions %#llx",u64(r.a));break;
     case NativeAdrenoSubmitWhyBytes: break;
-    default: snprintf(tail,sizeof tail,", %s",status);break;
+    default: (void)snprintf(tail,sizeof tail,", %s",status);break;
     }
     return snprintf(line,size,"submit refused: %s: entry %u/%u handle %#llx iova %#llx bytes %llu (%s)%s",what,r.index,r.count,u64(r.handle),
                     u64(r.iova),u64(r.bytes),mapping,tail);
@@ -286,15 +282,15 @@ static inline int NativeAdrenoSubmitRefusalLine(char *line,size_t size,const Nat
 
 /* The VM's totals: "va/map: VM <records>/<max> records, <ranges>/<capacity> ranges (<permille/10>%), <MiB> MiB mapped; pool <used>/<size>
  * MiB, <MiB> MiB outside it". */
-static inline void NativeAdrenoVaTotalsLine(char *line,size_t size,uint64_t objects,uint64_t max_objects,uint64_t spans,uint64_t capacity,
+static inline int NativeAdrenoVaTotalsLine(char *line,size_t size,uint64_t objects,uint64_t max_objects,uint64_t spans,uint64_t capacity,
     uint64_t mapped_mib,uint32_t pool_used_mib,uint32_t pool_mib,uint32_t outside_mib)
 {
-    if(!line || !size)return;
+    if(!line || !size)return 0;
     const uint64_t permille=capacity?spans*1000/capacity:0;
-    snprintf(line,size,"va/map: VM %llu/%llu records, %llu/%llu ranges (%llu.%llu%%), %llu MiB mapped; pool %u/%u MiB, %u MiB outside it",
-             (unsigned long long)objects,(unsigned long long)max_objects,(unsigned long long)spans,(unsigned long long)capacity,
-             (unsigned long long)(permille/10),(unsigned long long)(permille%10),(unsigned long long)mapped_mib,pool_used_mib,pool_mib,
-             outside_mib);
+    return snprintf(line,size,"va/map: VM %llu/%llu records, %llu/%llu ranges (%llu.%llu%%), %llu MiB mapped; pool %u/%u MiB, %u MiB outside it",
+                    (unsigned long long)objects,(unsigned long long)max_objects,(unsigned long long)spans,(unsigned long long)capacity,
+                    (unsigned long long)(permille/10),(unsigned long long)(permille%10),(unsigned long long)mapped_mib,pool_used_mib,pool_mib,
+                    outside_mib);
 }
 
 /* One connection: " <slot>:<name> <mapped MiB>/<window MiB>M pk<MiB of the window's highest end> <records>o <ranges>r", ranges in

@@ -261,7 +261,8 @@ bool NativeAdrenoVm::forbidden(uint64_t iova,uint64_t bytes) const
 }
 IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignment,uint64_t *out) const
 {
-    if(!out)return kIOReturnBadArgument;*out=0;
+    if(!out)return kIOReturnBadArgument;
+    *out=0;
     if(!attached_)return kIOReturnNotReady;
     VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
@@ -483,7 +484,8 @@ static bool needsSubmitMaintenance(const NativeAdrenoMemory *memory,unsigned per
 IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
     unsigned permissions,unsigned writeback,unsigned shareability,uint64_t *handle)
 {
-    if(!handle)return kIOReturnBadArgument;*handle=0;result_={};
+    if(!handle)return kIOReturnBadArgument;
+    *handle=0;result_={};
 #ifdef ADRENO830_MACOS
     refusal_={};   /* UniXNU-piano: this call's refusal only */
 #endif
@@ -593,7 +595,8 @@ IOReturn NativeAdrenoVm::mapClient(NativeAdrenoMemory *memory,uint64_t iova,unsi
     if(refusal)*refusal={};
     /* Validation before the lock uses only call-owned output, never the shared last-refusal slot. */
     const auto early=[&](uint8_t why,IOReturn status,uint64_t a=0,uint64_t b=0,uint64_t c=0) {
-        if(refusal)*refusal={why,a,b,c,memory};return status;
+        if(refusal)*refusal={why,a,b,c,memory};
+        return status;
     };
 #endif
     if(!handle)return kIOReturnBadArgument;
@@ -730,7 +733,8 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     const size_t slot=(size_t)(record-mappings_);if(slot<free_hint_)free_hint_=slot;
     __atomic_store_n(&bytes_,bytes_-record->memory->bytes(),__ATOMIC_RELAXED);
     *record=Mapping{};--objects_;
-    while(high_ && !mappings_[high_-1].memory)--high_;result_.complete=true;return kIOReturnSuccess;
+    while(high_ && !mappings_[high_-1].memory)--high_;
+    result_.complete=true;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::describe(uint64_t handle,uint64_t *iova,size_t *bytes,
     unsigned *permissions) const
@@ -1495,7 +1499,8 @@ IOReturn NativeAdrenoVm::preflightPaged(const NativeAdrenoMemory *memory,uint64_
 IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,
     unsigned shareability,uint64_t *handle,bool client,bool keep_reserve)
 {
-    if(!handle)return kIOReturnBadArgument;*handle=0;result_={};pg_->short_pages=0;pg_->short_alias=false;
+    if(!handle)return kIOReturnBadArgument;
+    *handle=0;result_={};pg_->short_pages=0;pg_->short_alias=false;
 #ifdef ADRENO830_MACOS
     refusal_={};
 #endif

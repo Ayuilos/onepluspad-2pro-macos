@@ -405,7 +405,8 @@ IOReturn NativeAdrenoUserClient::zeroPooled(Entry &entry,const NativeAdrenoRingC
 IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *request,
     NativeAdrenoAbiBoAllocReply *reply,const NativeAdrenoRingClock *clock)
 {
-    if(!request || !reply)return kIOReturnBadArgument;reply->handle=0;
+    if(!request || !reply)return kIOReturnBadArgument;
+    reply->handle=0;
 #ifdef ADRENO830_MACOS
     alloc_refusal_={};   /* UniXNU-piano: this call's refusal only */
 #endif
@@ -545,7 +546,8 @@ bool NativeAdrenoUserClient::isScanoutAddress(void *task,uint64_t address,uint64
 IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request,void *task,
     NativeAdrenoAbiBoAllocReply *reply)
 {
-    if(!request || !reply)return kIOReturnBadArgument;reply->handle=0;
+    if(!request || !reply)return kIOReturnBadArgument;
+    reply->handle=0;
 #ifdef ADRENO830_MACOS
     alloc_refusal_={};   /* UniXNU-piano: this call's refusal only */
 #endif
@@ -607,7 +609,8 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
 IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     NativeAdrenoAbiBoMapReply *reply)
 {
-    if(!request || !reply)return kIOReturnBadArgument;reply->iova=0;
+    if(!request || !reply)return kIOReturnBadArgument;
+    reply->iova=0;
 #ifdef ADRENO830_MACOS
     map_refusal_={};   /* UniXNU-piano: this call's refusal only */
 #endif
@@ -772,7 +775,8 @@ IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 }
 IOReturn NativeAdrenoUserClient::timestamp(NativeAdrenoAbiTimestamp *reply)
 {
-    if(!reply)return kIOReturnBadArgument;*reply={};
+    if(!reply)return kIOReturnBadArgument;
+    *reply={};
     if(!open_)return kIOReturnNotReady;
     if(!timer_)return kIOReturnUnsupported;
     return timer_->read(&reply->ticks);
@@ -786,7 +790,8 @@ IOReturn NativeAdrenoUserClient::attachDeviceInfo(const NativeAdrenoAbiDeviceInf
 }
 IOReturn NativeAdrenoUserClient::deviceInfo(NativeAdrenoAbiDeviceInfo *reply)
 {
-    if(!reply)return kIOReturnBadArgument;*reply={};
+    if(!reply)return kIOReturnBadArgument;
+    *reply={};
     if(!open_)return kIOReturnNotReady;
     if(!info_)return kIOReturnUnsupported;
     *reply=*info_;
@@ -803,7 +808,8 @@ IOReturn NativeAdrenoUserClient::attachStatus(const NativeAdrenoStatus *status)
 }
 IOReturn NativeAdrenoUserClient::status(NativeAdrenoAbiStatus *reply)
 {
-    if(!reply)return kIOReturnBadArgument;*reply={};
+    if(!reply)return kIOReturnBadArgument;
+    *reply={};
     if(!open_)return kIOReturnNotReady;
     if(!status_)return kIOReturnUnsupported;
     const NativeAdrenoStatusCounts counts=status_->counts();
@@ -990,7 +996,8 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
 IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     NativeAdrenoAbiBoCpuMapReply *reply)
 {
-    if(!request || !reply)return kIOReturnBadArgument;*reply={};
+    if(!request || !reply)return kIOReturnBadArgument;
+    *reply={};
     if(!open_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;

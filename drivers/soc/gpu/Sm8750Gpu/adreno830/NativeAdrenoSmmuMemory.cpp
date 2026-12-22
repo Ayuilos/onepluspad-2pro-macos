@@ -26,7 +26,8 @@ static int publishTableCoherent(void *cookie,volatile uint64_t *page,size_t byte
 static IOReturn bindVisibility(NativeAdrenoMemory *memory,ArmSmmu4KLiveVisibility *visibility,
     int (*publish)(void *,volatile uint64_t *,size_t))
 {
-    if(!visibility)return kIOReturnBadArgument;*visibility={};
+    if(!visibility)return kIOReturnBadArgument;
+    *visibility={};
     if(!memory || memory->quarantined() || !memory->deviceReferences() || !memory->mapping() ||
         memory->spanCount()!=1 || memory->spans()[0].offset ||
         memory->spans()[0].bytes!=memory->bytes())return kIOReturnBadArgument;

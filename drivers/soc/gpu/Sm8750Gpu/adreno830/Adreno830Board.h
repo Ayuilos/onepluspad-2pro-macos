@@ -162,7 +162,7 @@ static inline void Adreno830ParseKnobs(Adreno830Board *board,bool (*get)(void *c
     if(!board || !get)return;
     Adreno830KnobDefaults(&board->knobs);
     if(board->smmu_actlr)board->knobs.actlr=board->smmu_actlr;
-    board->flags&=~((1u<<Adreno830KnobCount)-1u|Adreno830BoardFlagPool);
+    board->flags&=~(((1u<<Adreno830KnobCount)-1u)|Adreno830BoardFlagPool);
     for(unsigned i=0;i<Adreno830KnobCount;++i) {
         uint32_t value=0;
         if(get(cookie,Adreno830KnobTable[i].name,&value)) {board->knobs.*Adreno830KnobTable[i].field=value;board->flags|=1u<<i;}

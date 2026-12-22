@@ -174,7 +174,7 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,uint32_t waitFor,
     uint32_t words[NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,
         marker=A830_CP_SET_MARKER_IFPC_DISABLE;
-    const uint32_t count=NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0);
+    const uint32_t count=NativeAdrenoRingPrologueWords+(reset?uint32_t(NativeAdrenoRingResetWords):0u);
     size_t n=packet(words,0,RingThreadControl,&br,1);
     if(reset) {
         const uint64_t at4=fence_iova_+A830_MEMPTRS_FENCE;
@@ -294,8 +294,8 @@ IOReturn NativeAdrenoRing::detach()
 }
 uint32_t NativeAdrenoRing::extraWords(bool framed,bool reset) const
 {
-    return framed?NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+NativeAdrenoRingFramedFenceWords:
-        NativeAdrenoRingFenceWords;
+    return framed?uint32_t(NativeAdrenoRingPrologueWords)+(reset?uint32_t(NativeAdrenoRingResetWords):0u)+uint32_t(NativeAdrenoRingFramedFenceWords):
+        uint32_t(NativeAdrenoRingFenceWords);
 }
 IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32_t *fence)
 {
@@ -317,7 +317,7 @@ IOReturn NativeAdrenoRing::replayFramed(const uint32_t *words,size_t word_count,
 }
 uint32_t NativeAdrenoRing::framedWords(size_t word_count,bool reset)
 {
-    const size_t words=word_count+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+NativeAdrenoRingFramedFenceWords;
+    const size_t words=word_count+NativeAdrenoRingPrologueWords+(reset?size_t(NativeAdrenoRingResetWords):0)+NativeAdrenoRingFramedFenceWords;
     return words<UINT32_MAX?uint32_t(words):UINT32_MAX;
 }
 IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,uint32_t replay,

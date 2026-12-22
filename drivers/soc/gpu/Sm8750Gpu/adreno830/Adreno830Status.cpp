@@ -2,8 +2,19 @@
 #include "Adreno830Status.h"
 #include <string.h>
 
+namespace {
+constexpr Adreno830Status initialStatus()
+{
+    Adreno830Status s{};
+    s.magic=Adreno830StatusMagic;
+    s.version=Adreno830StatusVersion;
+    s.bytes=uint16_t(sizeof(Adreno830Status));
+    return s;
+}
+}
+
 extern "C" {
-Adreno830Status adreno830_status={.magic=Adreno830StatusMagic,.version=Adreno830StatusVersion,.bytes=uint16_t(sizeof(Adreno830Status))};
+Adreno830Status adreno830_status=initialStatus();
 /* Weak empty defaults for boards without the boot overlay or before the publish shell provides the registry property and
  * the user-space report page; PD/drivers/BootProgress and NativeAdrenoPublish.cpp supply the strong definitions. A
  * statically linked kernel refuses undefined weak references, so the defaults are definitions, not weak imports. */
@@ -434,7 +445,7 @@ unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno8
     if(!status)return 0;
     row0(status,Row(rows[0]));
     page(status,rows,queue,clients);
-    return mode==0?0:mode==1?1:Adreno830StatusRows;
+    return mode==0?0u:mode==1?1u:unsigned(Adreno830StatusRows);
 }
 
 unsigned adreno830_status_format(const Adreno830Status *status,char rows[Adreno830StatusRows][Adreno830StatusRowBytes],unsigned mode,

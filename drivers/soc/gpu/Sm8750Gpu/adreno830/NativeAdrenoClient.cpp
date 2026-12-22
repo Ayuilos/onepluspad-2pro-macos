@@ -25,7 +25,8 @@ IOReturn NativeAdrenoClient::close()
 }
 IOReturn NativeAdrenoClient::query(NativeAdrenoAbiParams *params)
 {
-    if(!params)return kIOReturnBadArgument;*params={};
+    if(!params)return kIOReturnBadArgument;
+    *params={};
     if(!open_)return kIOReturnNotReady;
     *params=params_;
     return kIOReturnSuccess;
@@ -33,7 +34,8 @@ IOReturn NativeAdrenoClient::query(NativeAdrenoAbiParams *params)
 IOReturn NativeAdrenoClient::allocBo(uint64_t bytes,uint32_t align_log2,bool contiguous,
     uint64_t *handle)
 {
-    if(!handle)return kIOReturnBadArgument;*handle=0;
+    if(!handle)return kIOReturnBadArgument;
+    *handle=0;
     if(!open_)return kIOReturnNotReady;
     if(!bytes || (bytes&4095) || bytes>params_.max_bo_bytes || align_log2<12 ||
         align_log2>24)return kIOReturnBadArgument;
@@ -47,7 +49,8 @@ IOReturn NativeAdrenoClient::allocBo(uint64_t bytes,uint32_t align_log2,bool con
 IOReturn NativeAdrenoClient::mapBo(uint64_t handle,uint64_t iova,uint32_t permissions,
     uint32_t writeback,uint32_t shareability,uint64_t *mapped)
 {
-    if(!mapped)return kIOReturnBadArgument;*mapped=0;
+    if(!mapped)return kIOReturnBadArgument;
+    *mapped=0;
     if(!open_)return kIOReturnNotReady;
     if(!handle || iova&4095)return kIOReturnBadArgument;
     NativeAdrenoAbiBoMap request{handle,iova,permissions,writeback,shareability,0};
@@ -68,7 +71,8 @@ IOReturn NativeAdrenoClient::freeBo(uint64_t handle)
 IOReturn NativeAdrenoClient::submit(const NativeAdrenoAbiSubmitBuffer *buffers,size_t count,
     uint64_t wait_fence,uint64_t wait_timeout_ns,uint64_t *fence,uint64_t queue)
 {
-    if(!fence)return kIOReturnBadArgument;*fence=0;
+    if(!fence)return kIOReturnBadArgument;
+    *fence=0;
     if(!open_)return kIOReturnNotReady;
     if(!buffers || !count || count>NativeAdrenoAbiMaxBuffers)return kIOReturnBadArgument;
     NativeAdrenoAbiSubmit request{};
@@ -92,7 +96,8 @@ IOReturn NativeAdrenoClient::waitFence(uint64_t fence,uint64_t timeout_ns)
 }
 IOReturn NativeAdrenoClient::deviceInfo(NativeAdrenoAbiDeviceInfo *info)
 {
-    if(!info)return kIOReturnBadArgument;*info={};
+    if(!info)return kIOReturnBadArgument;
+    *info={};
     if(!open_)return kIOReturnNotReady;
     NativeAdrenoAbiDeviceInfo reply{};
     const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodGetDeviceInfo,
@@ -102,7 +107,8 @@ IOReturn NativeAdrenoClient::deviceInfo(NativeAdrenoAbiDeviceInfo *info)
 }
 IOReturn NativeAdrenoClient::timestamp(uint64_t *ticks)
 {
-    if(!ticks)return kIOReturnBadArgument;*ticks=0;
+    if(!ticks)return kIOReturnBadArgument;
+    *ticks=0;
     if(!open_)return kIOReturnNotReady;
     NativeAdrenoAbiTimestamp reply{};
     const IOReturn status=transport_.call(transport_.cookie,NativeAdrenoMethodGetTimestamp,
@@ -123,7 +129,8 @@ IOReturn NativeAdrenoClient::status(uint64_t *faults,uint64_t *suspends)
 }
 IOReturn NativeAdrenoClient::cpuMap(uint64_t handle,uint32_t *token,uint64_t *bytes)
 {
-    if(!token || !bytes)return kIOReturnBadArgument;*token=0;*bytes=0;
+    if(!token || !bytes)return kIOReturnBadArgument;
+    *token=0;*bytes=0;
     if(!open_)return kIOReturnNotReady;
     if(!handle)return kIOReturnBadArgument;
     NativeAdrenoAbiBoCpuMap request{handle};
@@ -143,7 +150,8 @@ IOReturn NativeAdrenoClient::cpuUnmap(uint64_t handle,uint32_t token)
 }
 IOReturn NativeAdrenoClient::createQueue(uint64_t *queue)
 {
-    if(!queue)return kIOReturnBadArgument;*queue=0;
+    if(!queue)return kIOReturnBadArgument;
+    *queue=0;
     if(!open_)return kIOReturnNotReady;
     NativeAdrenoAbiQueue request{0};
     NativeAdrenoAbiQueueReply reply{};
@@ -174,7 +182,8 @@ IOReturn NativeAdrenoClient::setMetadata(uint64_t handle,const void *bytes,uint3
 IOReturn NativeAdrenoClient::getMetadata(uint64_t handle,void *out,uint32_t capacity,
     uint32_t *length)
 {
-    if(!length)return kIOReturnBadArgument;*length=0;
+    if(!length)return kIOReturnBadArgument;
+    *length=0;
     if(!open_)return kIOReturnNotReady;
     if(!handle || capacity>NativeAdrenoAbiMetadataBytes || (capacity && !out))
         return kIOReturnBadArgument;

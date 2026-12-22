@@ -63,9 +63,9 @@ uint32_t A830Fence::fencePageFlags() const
     const uint32_t *extRec=__atomic_load_n(&ext_recovering_,__ATOMIC_ACQUIRE);
     const bool isLost=lost() || (extLost && __atomic_load_n(extLost,__ATOMIC_ACQUIRE)!=0);
     const bool isRec=extRec && __atomic_load_n(extRec,__ATOMIC_ACQUIRE)!=0;
-    return (isLost?NativeAdrenoFenceFlagLost:0u)|
-           (polling()?NativeAdrenoFenceFlagPolling:0u)|
-           (isRec?NativeAdrenoFenceFlagRecovering:0u);
+    return (isLost?uint32_t(NativeAdrenoFenceFlagLost):0u)|
+           (polling()?uint32_t(NativeAdrenoFenceFlagPolling):0u)|
+           (isRec?uint32_t(NativeAdrenoFenceFlagRecovering):0u);
 }
 
 void A830Fence::publishFenceFlags() const
