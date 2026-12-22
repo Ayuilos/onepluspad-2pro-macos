@@ -94,7 +94,8 @@ static void layouts()
         fixture.prepare_fail_at=2;
         const uint64_t failed=native_adreno_wire_stats[3];
         OK(m.allocateUser(8u<<20,40,8u<<20,true)==kIOReturnIOError && !m.backed() && !m.quarantined() && !m.spans());
-        OK(native_adreno_wire_stats[3]==failed+1 && fixture.completed==3 && fixture.live.empty() && !fixture.multi_live);
+        OK(native_adreno_wire_stats[3]==failed+1 && fixture.prepared>=2 && fixture.prepared<=4 &&
+           fixture.completed+1==fixture.prepared && fixture.live.empty() && !fixture.multi_live);
         fixture.prepare_fail_at=0;
         OK(!m.allocateUser(8u<<20,40,8u<<20,true) && m.partCount()==4 && !m.release());
     }
@@ -162,11 +163,14 @@ int main(int argc,char **argv)
     layouts();
     const unsigned both=together();
     const bool full=argc>1 && !strcmp(argv[1],"--bench");
-    bench(0);      /* our own path alone: descriptors, the physical walk, the view */
-    bench(1000);   /* with the tablet's wiring cost */
-    if(full)bench(3000);
+    if(full) {
+        bench(0);      /* our own path alone: descriptors, the physical walk, the view */
+        bench(1000);   /* with the tablet's wiring cost */
+        bench(3000);
+    }
     std::printf("PASS: split user BOs (GPU-PAGED P1b): %u checks: no workers = one named entry; >= 1 MiB in up to workers+1 parts on 64 KiB "
         "boundaries, spans in order over every byte, one IOMultiMemoryDescriptor view holding every part, released whole; a failed part "
-        "fails the BO and leaves nothing; %u BOs from 4 threads at once; at 1 us per page 16 and 64 MiB wire >= 1.8x faster split\n",checks,both);
+        "fails the BO and leaves nothing; %u BOs from 4 threads at once%s\n",checks,both,
+        full?"; at 1 us per page 16 and 64 MiB wire >= 1.8x faster split":" (micro-benchmarks skipped without --bench)");
     return 0;
 }

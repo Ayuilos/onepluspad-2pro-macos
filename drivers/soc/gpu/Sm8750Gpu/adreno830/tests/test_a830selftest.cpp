@@ -231,6 +231,7 @@ uint64_t aoCounter(void *) {return 0x123456789ull;}
 
 /* Everything of one S8 run lives for the whole program (thread calls and the CP worker may still reference it). */
 World *previousWorld;
+std::vector<World *> allWorlds;
 World *world(bool cohtest=false,bool with_vm=true,bool with_recover=false,uint32_t coherent=0,bool coherent_given=false)
 {
     if(previousWorld)previousWorld->fence.stopWatchdog();
@@ -238,6 +239,7 @@ World *world(bool cohtest=false,bool with_vm=true,bool with_recover=false,uint32
     gGic.reset();
     adreno830_status_reset();
     World *w=new World;
+    allWorlds.push_back(w);
     w->gpu.mask=A8XX_INT_MASK;
     w->gpu.set(A8XX_CP_ALWAYS_ON_COUNTER,0x89ABCDEF);w->gpu.set(A8XX_CP_ALWAYS_ON_COUNTER_HI,0x12);
     gGic.level=[w](uint32_t) {return w->gpu.asserted();};
@@ -506,6 +508,15 @@ int main()
     withoutVm();
     a830HostCallsIdle(2000);
     a830HostShutdown();
+    gGic.level=nullptr;
+    previousWorld=nullptr;
+    for(World *w:allWorlds) {
+        if(w->cp.worker.joinable())finish(w);
+        for(Page *p:w->pages)delete p;
+        w->pages.clear();
+        delete w;
+    }
+    allWorlds.clear();
     std::printf("PASS: A830SelfTest %u checks: S8 default (CP_MEM_WRITE + IRQ fence, V4, V9a) and cohtest (V9b, V9c) sequences, "
                 "reasons 19/5/6/18, M10 recovery of a probe hang, S8 page and coh_limit, VM policy, probe streams\n",checks);
     return 0;

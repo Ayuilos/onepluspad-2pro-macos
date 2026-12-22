@@ -45,7 +45,7 @@ static int w64(void *,size_t,uint64_t){return 0;}
 static int bar(void *){return 0;}
 static const ArmSmmu4KIo tableIo{&rec,0x40000,r32,r64,w32,w64,bar};
 static NativeAdrenoSmmuProgrammer programmer()
-{return {&rec,&tableIo,0x4C017E18,0x40000015,0x5511,claim,program,route,verify,faultStreams,disable,false};}
+{return {&rec,&tableIo,0x4C017E18,0x40000015,0x5511,claim,program,route,verify,faultStreams,disable};}
 
 int main()
 {
@@ -166,7 +166,8 @@ int main()
         rec=Recorder{};
         ++cases;
     }
-    CHECK(fixture.live.size()==3);   /* the pools of the two programmed contexts (never torn down) and the guard page */
+    CHECK(fixture.live.size()==3 && fixture.host_locks.empty());   /* the pools of the two programmed contexts (never torn down) and the guard page */
+    fixtureDiscardRetained();
     std::printf("PASS: %u SMMU context cases with an injected programmer: kit image from the SMMU's IDs, claim before program, route "
         "after, LPAC on the enabled bank, TTBR1 guard as ASID|table, fault before disable, 5 poisoning failures\n",cases);
 }

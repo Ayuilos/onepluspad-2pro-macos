@@ -68,11 +68,22 @@ struct Path {
     NativeAdrenoRing ring;
     NativeAdrenoSubmit execbuf;
     NativeAdrenoUserClient client;
+    ~Path();
 };
 static uint32_t ringmem[8192],fencemem[1024];
 static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
 static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
+Path::~Path()
+{
+    (void)client.releaseAll(&ringclock,1000);
+    (void)execbuf.attachLocks(nullptr);
+    (void)execbuf.detach();
+    (void)ring.detach();
+    (void)vm.detach();
+    (void)tables.retireAfterQuiescence();
+    (void)tables.release();
+}
 static void smmuReset(void)
 {
     std::memset(mmio,0,sizeof(mmio));mf={};streams=(ArmSmmu4KStreamState){};
@@ -97,7 +108,8 @@ static int exposed(Path &p,uint32_t output_bits=36)
     if(status)return failed(1,status);
     status=NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,Base,ArenaBytes,0,16,&p.arena,&p.state,&p.visibility);
     if(status)return failed(2,status);
-    context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.lower_tables=&p.state.tables,
+    context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.upper=nullptr,
+        .lower_tables=&p.state.tables,.upper_tables=nullptr,
         .id0=mmio[0x20/4],.id2=mmio[0x28/4],.asid=1,.coherent_walk=1,
         .stall_on_fault=0,.continue_after_fault=1};
     ArmSmmu4KContextConfig actual=context;

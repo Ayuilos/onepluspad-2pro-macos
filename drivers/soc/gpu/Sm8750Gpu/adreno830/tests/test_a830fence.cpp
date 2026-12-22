@@ -34,6 +34,8 @@ struct Rig {
 };
 
 Rig *previous;
+std::vector<Rig *> allRigs;
+std::vector<A830Fence *> allFences;
 Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t slice_ms=0,uint32_t initial_fence=0)
 {
     /* the previous case's ring may still look busy: its watchdog must not fire into this case */
@@ -43,6 +45,7 @@ Rig *fresh(bool with_irq=true,uint32_t period_ms=0,uint32_t hang_ms=0,uint32_t s
     gGic.reset();
     sink=Sink{};
     Rig *rig=new Rig;
+    allRigs.push_back(rig);
     rig->gpu.mask=A8XX_INT_MASK;
     gGic.level=[rig](uint32_t) {return rig->gpu.asserted();};
     A830FenceConfig fc{};
@@ -119,7 +122,7 @@ void racingWakeups()
         for(uint32_t seq=1;seq<=rounds;++seq) {
             while(next.load(std::memory_order_acquire)<seq)std::this_thread::yield();
             const unsigned spin=random()%400;
-            for(volatile unsigned i=0;i<spin;i=i+1) {}
+            for(volatile unsigned i=0;i<spin;) {i=i+1;}
             if(random()%3==0)std::this_thread::sleep_for(std::chrono::microseconds(random()%50));
             complete(rig,seq);
         }
@@ -258,9 +261,9 @@ void watchdogHang()
     EXPECT(rig->fence.inFlight() && rig->fence.watchdogStats().armed==1);
     rig->gpu.set(A8XX_CP_RB_RPTR,0x30);
     rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_BASE,0x21000000);rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,12);
-    /* the first look sets the signature; four more 500 ms looks without any change make 2 s: a hang */
-    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==0 && sink.lost==0);
-    for(int i=1;i<4;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
+    /* the first look captures the initial CP signature and counts 500 ms; three more unchanged 500 ms looks reach 2 s: a hang */
+    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==500 && sink.lost==0);
+    for(int i=1;i<3;++i) {EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);}
     EXPECT(rig->fence.watchdogStats().stalled_ms==1500);
     EXPECT(a830HostRunCalls(true)>=1);
     EXPECT(sink.lost==1 && sink.report.kind==A830IrqFaultWatchdog && sink.report.reason==A830ReasonHang && sink.report.detail==2000);
@@ -276,12 +279,14 @@ void watchdogProgress()
     Rig *rig=fresh(true,500,2000);
     rig->memptrs[1]=20;
     rig->fence.submitted(21);
-    /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> progress */
-    for(uint32_t i=0;i<12;++i) {
+    /* one long IB: neither fence nor RPTR moves, but IB1_REM_SIZE shrinks -> up to kHangProgressRetries (3) progress resets */
+    rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,1000);
+    EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==500 && sink.lost==0);
+    for(uint32_t i=1;i<=3;++i) {
         rig->gpu.setPipe(A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,1000-i);
-        EXPECT(a830HostRunCalls(true)==1 && sink.lost==0);
+        EXPECT(a830HostRunCalls(true)==1 && rig->fence.watchdogStats().stalled_ms==0 && sink.lost==0);
     }
-    /* a moving fence (more work submitted meanwhile) is progress as well */
+    /* a moving fence (more work submitted meanwhile) resets both stalled_ms and progress retries */
     rig->fence.submitted(30);
     for(uint32_t i=0;i<6;++i) {
         rig->memptrs[1]=21+i;
@@ -430,7 +435,8 @@ void queueMeter()
     ++queueCases;
     /* The meter starts at the fence the CP reached before start(). */
     static uint32_t early[16]={0,50};
-    A830Fence *late=new A830Fence;   /* kept, like the rigs: its watchdog call stays allocated */
+    A830Fence *late=new A830Fence;   /* kept until shutdown, like the rigs: its watchdog call stays allocated */
+    allFences.push_back(late);
     A830FenceConfig config{};config.memptrs=early;config.watchdog_period_ms=3600000;config.hang_ms=3600000;
     EXPECT(late->start(config)==kIOReturnSuccess && late->queueSeen()==50);
     late->stopWatchdog();
@@ -475,13 +481,13 @@ void retirementWrap()
     EXPECT(adreno830_status.retired==2);
     rig->memptrs[1]=1;f.queueCompleted(a830Now(),true);
     f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     rig->memptrs[1]=0xffffffffu;f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     f.forceComplete(3);f.queueCompleted(a830Now(),false);
-    EXPECT(adreno830_status.retired==4);
+    EXPECT(adreno830_status.retired==3);
     rig->memptrs[1]=5;f.queueCompleted(a830Now(),true);
-    EXPECT(adreno830_status.retired==6);
+    EXPECT(adreno830_status.retired==5);
 }
 
 /* The accountant's second look: a completion that arrives in the middle of a pass (its interrupt on another CPU finds the accountant at
@@ -743,6 +749,12 @@ int main()
     queueAttributionEdges();
     a830HostRunCalls(true);
     a830HostShutdown();
+    gGic.level=nullptr;
+    previous=nullptr;
+    for(A830Fence *f:allFences)delete f;
+    allFences.clear();
+    for(Rig *r:allRigs)delete r;
+    allRigs.clear();
     std::printf("PASS: job attribution: %u cases (service from the later of stamp and previous completion, external time ahead of "
                 "each render-server job without what the oldest had run by its stamp, n4 above 4 ms, external jobs and busy time, "
                 "several completions under one interrupt (fw high with the external job first, low behind the render server's), kernel "

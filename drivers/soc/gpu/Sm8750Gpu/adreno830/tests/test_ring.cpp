@@ -3,7 +3,6 @@
  * host-test: NativeAdrenoRing.cpp */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoRing.h"
-#include "A830Profile.h"
 #include "A830Regs.h"
 #include <cstdio>
 #include <cstring>
@@ -195,11 +194,8 @@ int main()
     }
     /* Framed submissions: the first one enters a fresh context (Gen8 a6xx_set_pagetable entry with both SRAM inits and the
      * 0x19F wait), later ones of the same client do not; a client change does. The thread before the user words is BOTH in
-     * every prologue (Linux a7xx_submit; a BR-only thread stalls Turnip's first Gen8 submission), and the framing does not
-     * depend on the bring-up profile (A830Profile.h): both profiles emit the same ring words. */
-    static uint32_t byProfile[A830ProfileCount][8192];
-    for(uint32_t profile:{uint32_t(A830ProfileDesign),uint32_t(A830ProfileAnnibale)}) {
-        adreno830_profile_value=profile;
+     * every prologue (Linux a7xx_submit; a BR-only thread stalls Turnip's first Gen8 submission). */
+    {
         reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);
         const uint32_t words[2]={0xaaaa0001,0xaaaa0002};
         uint32_t fence=0;
@@ -246,10 +242,8 @@ int main()
         r.requestContextReset();
         consume(3);
         CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && op(ring[third+first+2])==0x14);
-        std::memcpy(byProfile[profile],ring,sizeof(ring));
+        CHECK(fence==4 && ring[third+first+6]==3);   /* explicit requestContextReset waits for fence 3 */
     }
-    CHECK(!std::memcmp(byProfile[A830ProfileDesign],byProfile[A830ProfileAnnibale],sizeof(ring)));
-    adreno830_profile_value=A830ProfileAnnibale;
     ++cases;
     /* The fenced WPTR write (KGSL gen8_fenced_write): a dropped write is given again after 10 us, the status never cleared;
      * more than 100 tries is recorded; the 200th failure is an error that poisons the ring. Every WPTR write is fenced. */

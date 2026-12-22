@@ -54,7 +54,6 @@ static IOReturn unused(void *,unsigned,const ArmSmmu4KStream *) {CHECK(0);return
 static IOReturn unusedProgram(void *,unsigned,const ArmSmmu4KContextImage *,uint64_t,NativeAdrenoSmmuProgramReport *) {CHECK(0);return 1;}
 static IOReturn unusedDisable(void *,unsigned) {CHECK(0);return kIOReturnUnsupported;}
 static NativeAdrenoSmmuProgrammer programmer;
-static bool syncAfterMap;   /* the programmer's sync_after_map (A830Smmu sets it in the annibale profile) */
 static const ArmSmmu4KStream routes[2]={{0,0},{3,1}};
 
 struct Fixture {
@@ -70,8 +69,7 @@ static void smmuReset()
 {
     model.boot(77);prog=Programmer{};
     tableIo=model.io;tableIo.read32=tableRead32;
-    programmer={&prog,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable,
-                syncAfterMap};
+    programmer={&prog,&tableIo,0x4C017E18,0x40000015,0x5511,unused,unusedProgram,unused,verify,faultStreams,unusedDisable};
 }
 /* A prepared lower arena of `pages` leaves at `base`, bound to CB0 as the A830 programmer left it. */
 static IOReturn exposed(Fixture &s,size_t capacity=32,size_t pages=16,uint64_t base=0x800000,size_t tablePages=0,unsigned inputBits=32)
@@ -81,8 +79,10 @@ static IOReturn exposed(Fixture &s,size_t capacity=32,size_t pages=16,uint64_t b
     IOReturn status=s.tables.allocate(tablePages*4096,36,true,tablePages*4096);if(status)return status;
     status=NativeAdrenoPrepareSmmuMemory(&s.tables,inputBits,36,base,pages*UINT64_C(4096),0,pages,&s.arena,&s.state,&s.visibility);
     if(status)return status;
-    s.context=(ArmSmmu4KContextConfig){.lower=&s.arena.config,.lower_tables=&s.state.tables,
-        .id0=0x4C017E18,.id2=0x5511,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+    s.context={};
+    s.context.lower=&s.arena.config;s.context.lower_tables=&s.state.tables;
+    s.context.id0=0x4C017E18;s.context.id2=0x5511;s.context.asid=1;s.context.coherent_walk=1;
+    s.context.stall_on_fault=0;s.context.continue_after_fault=1;
     const NativeAdrenoSmmuBinding binding{&programmer,&s.context,0,A830SmmuModel::cb(0),routes,2};
     NativeAdrenoVmRegion lower={&s.tables,&s.arena,&s.state};
     return s.vm.attach(binding,&lower,nullptr,capacity,1000);
@@ -92,7 +92,7 @@ static IOReturn object(Fixture &s,size_t pages)
 static void release(Fixture &s)
 {
     CHECK(!s.vm.detach() && !s.tables.retireAfterQuiescence() && !s.tables.release());
-    CHECK(fixture.live.empty() && fixture.metadata.empty());
+    CHECK(fixture.live.empty() && fixture.metadata.empty() && fixture.host_locks.empty());
 }
 
 /* The board path: attach proves both regions and the routes once and records the regions as proved at CB0's offset; a map
@@ -604,8 +604,10 @@ static void poisoning()
         model.boot(78);prog=Programmer{};prog.verify=kIOReturnIOError;
         CHECK(s.tables.allocate(32*4096,36,true,32*4096)==kIOReturnSuccess);
         CHECK(!NativeAdrenoPrepareSmmuMemory(&s.tables,32,36,0x800000,16*4096,0,16,&s.arena,&s.state,&s.visibility));
-        s.context=(ArmSmmu4KContextConfig){.lower=&s.arena.config,.lower_tables=&s.state.tables,
-            .id0=0x4C017E18,.id2=0x5511,.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+        s.context={};
+        s.context.lower=&s.arena.config;s.context.lower_tables=&s.state.tables;
+        s.context.id0=0x4C017E18;s.context.id2=0x5511;s.context.asid=1;s.context.coherent_walk=1;
+        s.context.stall_on_fault=0;s.context.continue_after_fault=1;
         NativeAdrenoVmRegion lower={&s.tables,&s.arena,&s.state};
         const NativeAdrenoSmmuBinding binding{&programmer,&s.context,0,A830SmmuModel::cb(0),routes,2};
         CHECK(s.vm.attach(binding,&lower,nullptr,32,1000)==kIOReturnIOError && s.vm.poisoned() && prog.faults==1);
@@ -613,37 +615,35 @@ static void poisoning()
         NativeAdrenoVm other;
         CHECK(other.attach(empty,&lower,nullptr,32,1000)==kIOReturnBadArgument);
     }
-    fixture=MemoryFixture{};   /* the poisoned objects above stay quarantined on purpose */
+    fixtureDiscardRetained();   /* the poisoned objects above stay quarantined on purpose */
 }
 
-/* A programmer with sync_after_map (A830Smmu's annibale profile, kernel-sequences section 14 row 12): every successful map ends
- * with exactly one TLBIASID of the context's ASID and one TLBSYNC (TLBSTATUS polled) and writes no other register; a refused
- * map reaches no register; the unmap stays its pages' TLBIVAL and one TLBSYNC; a sync past its budget fails the map and
- * poisons the VM like any table transaction (streams FAULT, the buffer stays referenced). Returns the checks made. */
-static unsigned syncAfterMapCases()
+/* Register-free map / fenced unmap path: neither a valid map nor a refused map touches any SMMU register; unmap emits
+ * TLBIVAL for the unmapped pages and one TLBSYNC; a TLBSYNC past its budget fails the unmap and poisons the VM
+ * (streams FAULT, buffer stays quarantined and referenced). Returns the checks made. */
+static unsigned mapRegisterFreeCases()
 {
     unsigned checks=0;
-    syncAfterMap=true;
     {
         Fixture s;
         CHECK(exposed(s)==kIOReturnSuccess && object(s,2)==kIOReturnSuccess);
         unsigned writes=model.writes,reads=model.reads;
         const unsigned asids=model.tlbiasid,syncs=model.tlbsync,alls=model.tlbiall;
-        model.last_tlbiasid=0;model.tlbival.clear();
+        model.tlbival.clear();
         uint64_t handle=0;
         CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess && handle && !s.vm.poisoned());
-        CHECK(model.tlbiasid==asids+1 && model.last_tlbiasid==1 && model.tlbsync==syncs+1 && model.tlbiall==alls);
-        CHECK(model.writes==writes+2 && model.reads>reads && model.tlbival.empty() && model.violations==0);
+        CHECK(model.writes==writes && model.reads==reads);
+        CHECK(model.tlbiasid==asids && model.tlbsync==syncs && model.tlbiall==alls && model.tlbival.empty());
+        CHECK(model.violations==0);
         ++checks;
-        writes=model.writes;reads=model.reads;
         uint64_t refused=0;
         CHECK(s.vm.map(&s.object,0,0x0,3,0,2,&refused)==kIOReturnBadArgument && !refused);   /* below the region */
         CHECK(model.writes==writes && model.reads==reads);
         ++checks;
         volatile uint32_t fence=0;
         s.vm.setFenceSource(&fence);
-        CHECK(s.vm.unmap(handle)==kIOReturnSuccess && model.tlbival.size()==2 && model.tlbiasid==asids+1 &&
-              model.tlbsync==syncs+2 && model.last_tlbiasid==1);
+        CHECK(s.vm.unmap(handle)==kIOReturnSuccess);
+        CHECK(model.tlbival.size()==2 && model.tlbiasid==asids && model.tlbsync==syncs+1);
         CHECK(!s.object.release());
         ++checks;
         release(s);
@@ -651,26 +651,17 @@ static unsigned syncAfterMapCases()
     {
         Fixture s;
         CHECK(exposed(s)==kIOReturnSuccess && object(s,1)==kIOReturnSuccess);
-        prog.tlb_limit=prog.tlb_reads+1;model.tlb_busy=100;
         uint64_t handle=0;
-        CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnIOError && !handle && s.vm.poisoned() && prog.faults==1);
+        CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess && handle);
+        prog.tlb_limit=prog.tlb_reads+1;model.tlb_busy=100;
+        CHECK(s.vm.unmap(handle)==kIOReturnIOError);
+        CHECK(s.vm.poisoned() && prog.faults==1);
         CHECK(s.object.quarantined() && s.object.deviceReferences()>=1 && model.at(0xC00)==0x20300 && s.state.poisoned);
         CHECK(s.vm.map(&s.object,0,0x802000,3,0,2,&handle)==kIOReturnNotReady);
         prog.tlb_limit=0;model.tlb_busy=2;
         ++checks;
     }
-    syncAfterMap=false;
-    fixture=MemoryFixture{};   /* the poisoned objects above stay quarantined on purpose */
-    {
-        Fixture s;   /* without the flag (the design's programmer) a map touches no register */
-        CHECK(exposed(s)==kIOReturnSuccess && object(s,1)==kIOReturnSuccess);
-        const unsigned writes=model.writes,reads=model.reads;
-        uint64_t handle=0;
-        CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess && model.writes==writes && model.reads==reads);
-        CHECK(!s.vm.unmap(handle) && !s.object.release());
-        release(s);
-        ++checks;
-    }
+    fixtureDiscardRetained();   /* the poisoned objects above stay quarantined on purpose */
     return checks;
 }
 
@@ -682,7 +673,8 @@ static int pr64(void *,size_t at,uint64_t *v){std::memcpy(v,peer+at/4,8);return 
 static int pw32(void *,size_t at,uint32_t v){if((at&0xFFF)==0x58 && at>=0x20000){peer[at/4]&=~v;return 0;}peer[at/4]=v;return 0;}
 static unsigned peer64;
 static int pw64(void *,size_t at,uint64_t v){CHECK((at&0xFFF)==0x620 || (at&0xFFF)==0x20 || (at&0xFFF)==0x28);++peer64;
-    if((at&0xFFF)!=0x620)std::memcpy(peer+at/4,&v,8);return 0;}
+    if((at&0xFFF)!=0x620)std::memcpy(peer+at/4,&v,8);
+    return 0;}
 static int pbar(void *){return 0;}
 static void kitStreams()
 {
@@ -693,8 +685,8 @@ static void kitStreams()
     NativeAdrenoMemory tables;ArmSmmu4KLiveArena arena;ArmSmmu4KLiveState state{};ArmSmmu4KLiveVisibility visibility;
     CHECK(!tables.allocate(32*4096,40,true,32*4096));
     CHECK(!NativeAdrenoPrepareSmmuMemory(&tables,32,40,0x800000,16*4096,0,16,&arena,&state,&visibility));
-    ArmSmmu4KContextConfig context{.lower=&arena.config,.lower_tables=&state.tables,.id0=peer[0x20/4],.id2=peer[0x28/4],
-        .asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
+    ArmSmmu4KContextConfig context{.lower=&arena.config,.upper=nullptr,.lower_tables=&state.tables,.upper_tables=nullptr,
+        .id0=peer[0x20/4],.id2=peer[0x28/4],.asid=1,.coherent_walk=1,.stall_on_fault=0,.continue_after_fault=1};
     ArmSmmu4KProgramResult programmed;
     CHECK(ArmSmmu4KProgramDisabledContext(&io,2,&context,1000,&programmed)==ArmSmmu4KSuccess);
     ArmSmmu4KStreamState streams{};ArmSmmu4KStreamResult result;
@@ -708,7 +700,7 @@ static void kitStreams()
     peer64=0;
     CHECK(!vm.map(&bo,0,0x800000,3,0,2,&handle) && !vm.unmap(handle) && peer64==2);
     CHECK(!bo.release() && !vm.detach() && !tables.retireAfterQuiescence() && !tables.release());
-    CHECK(fixture.live.empty() && fixture.metadata.empty());
+    CHECK(fixture.live.empty() && fixture.metadata.empty() && fixture.host_locks.empty());
 }
 
 /* The VM lock (M10): two threads mapping and unmapping their own buffers concurrently. */
@@ -769,9 +761,9 @@ int main()
     wideAperture();
     coherentWalk();
     poisoning();
-    const unsigned synced=syncAfterMapCases();
-    std::printf("PASS: VM with the annibale programmer's sync_after_map: %u checks (one TLBIASID + TLBSYNC per map, none for a "
-        "refused map, unmap unchanged, a stuck sync poisons; none without the flag)\n",synced);
+    const unsigned synced=mapRegisterFreeCases();
+    std::printf("PASS: VM register-free map and unmap TLB invalidation: %u checks (valid/refused maps touch no SMMU register, "
+        "unmap issues TLBIVAL + TLBSYNC, stuck unmap sync poisons)\n",synced);
     kitStreams();
     const unsigned threaded=concurrent();
 #ifdef ADRENO830_MACOS

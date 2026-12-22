@@ -526,9 +526,7 @@ for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
   case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
   cc -std=c11 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
 done
-cp "$a/NativeAdrenoMemory.cpp" "$OUT/NativeAdrenoMemory.cpp"
-python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__asm__ volatile(\"dsb sy\":::\"memory\");", "__atomic_thread_fence(__ATOMIC_SEQ_CST);"))' "$OUT/NativeAdrenoMemory.cpp"
-for s in "$OUT/NativeAdrenoMemory" "$a/NativeAdrenoSmmuMemory" "$a/NativeAdrenoVm" "$a/NativeAdrenoSmmuContext"; do
+for s in "$a/NativeAdrenoMemory" "$a/NativeAdrenoSmmuMemory" "$a/NativeAdrenoVm" "$a/NativeAdrenoSmmuContext"; do
   c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
     -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" \
     -c "$s.cpp" -o "$OUT/obj/$(basename "$s").o"
@@ -651,6 +649,46 @@ run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 name = "gpu-llcc-island"
 paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750LlccIsland.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp"]
 run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp -o "$OUT/t" && "$OUT/t"'
+
+[[test]]
+name = "gpu-a830-memory-vm"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_memory test_p1wire test_vm_alias test_pagedvm test_smmu_memory test_vm test_gmumem test_gmumap'
+
+[[test]]
+name = "gpu-a830-smmu"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_smmuctx test_gmuctx'
+
+[[test]]
+name = "gpu-a830-ring-submit"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_ring test_submit test_userclient test_poolbypass test_client test_vamap'
+
+[[test]]
+name = "gpu-a830-tier"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830gputier test_tier_boalloc'
+
+[[test]]
+name = "gpu-a830-fence"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --out "$OUT" test_a830fence test_a830selftest'
+
+[[test]]
+name = "gpu-a830-zap"
+paths = ["drivers/soc/gpu/", "drivers/common/scm/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830zap'
+
+[[test]]
+name = "gpu-a830-units"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830cxgate test_board test_handleindex test_hwinit test_meter test_pciidentity test_pwrup test_sha256 test_timer'
+
+[[test]]
+name = "gpu-sm8750-platform"
+paths = ["drivers/soc/gpu/", "drivers/common/scm/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --out "$OUT" test_sm8750_aossqmp test_sm8750_llcc test_sm8750_scm test_sm8750_socinfo test_sm8750_tsens'
 
 [[test]]
 name = "power-battmgr"

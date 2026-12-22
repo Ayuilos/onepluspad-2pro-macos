@@ -67,11 +67,23 @@ struct Path {
     NativeAdrenoRing ring;
     NativeAdrenoSubmit submit;
     uint64_t handle=0;
+    ~Path();
 };
 static uint32_t ringmem[8192],fencemem[1024];
 static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
 static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
+Path::~Path()
+{
+    (void)submit.attachLocks(nullptr);
+    (void)submit.detach();
+    (void)ring.detach();
+    if(handle)(void)vm.unmap(handle);
+    (void)object.release();
+    (void)vm.detach();
+    (void)tables.retireAfterQuiescence();
+    (void)tables.release();
+}
 static void smmuReset(void)
 {
     std::memset(mmio,0,sizeof(mmio));mf={};streams=(ArmSmmu4KStreamState){};
@@ -88,9 +100,10 @@ static int exposed(Path &p,bool write_combined=true)
     if(p.tables.allocate(32*4096,40,true,32*4096))return kIOReturnNoMemory;
     if(NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,0x800000,65536,0,16,&p.arena,&p.state,&p.visibility))
         return kIOReturnBadArgument;
-    context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.lower_tables=&p.state.tables,
-        .id0=mmio[0x20/4],.id2=mmio[0x28/4],.asid=1,.coherent_walk=1,
-        .stall_on_fault=0,.continue_after_fault=1};
+    context={};
+    context.lower=&p.arena.config;context.lower_tables=&p.state.tables;
+    context.id0=mmio[0x20/4];context.id2=mmio[0x28/4];context.asid=1;context.coherent_walk=1;
+    context.stall_on_fault=0;context.continue_after_fault=1;
     ArmSmmu4KContextConfig actual=context;
     CHECK(ArmSmmu4KEncodeContext(&actual,&context_image)==ArmSmmu4KSuccess);
     mmio[0x1008/4]=context_image.cbar;mmio[0x1808/4]=context_image.cba2r;
@@ -112,7 +125,7 @@ static int exposed(Path &p,bool write_combined=true)
 /* The ring index right after a submission of n IB packets, from the ring index before it (and whether it carried the context entry). */
 static uint32_t after(uint32_t at,uint32_t n,bool reset)
 {
-    return at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+4*n+NativeAdrenoRingFramedFenceWords;
+    return at+NativeAdrenoRingPrologueWords+(reset?uint32_t(NativeAdrenoRingResetWords):0u)+4*n+NativeAdrenoRingFramedFenceWords;
 }
 /* The CP finished everything up to fence (and consumed the ring up to rptr). */
 static void complete(uint32_t fence,uint32_t rptr)
@@ -497,6 +510,7 @@ int main()
         CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
         ++historyCases;
     }
+    CHECK(fixture.live.empty() && fixture.metadata.empty() && fixture.host_locks.empty());
     std::printf("PASS: %u fence history cases (the client range of each issued fence for the page-fault attribution: in-flight "
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);

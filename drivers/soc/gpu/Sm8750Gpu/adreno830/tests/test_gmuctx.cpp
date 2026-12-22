@@ -38,8 +38,6 @@ static A830Smmu *surveyed(A830Smmu &smmu,A830SmmuHostPlatform &host,Adreno830Sta
 }
 int main()
 {
-    /* The expectations below are the design profile's context values; test_a830smmu covers both profiles. */
-    adreno830_profile_value = A830ProfileDesign;
     unsigned cases=0;
     const uint32_t cb2=A830SmmuModel::cb(2);
     /* The whole sequence over the boot state of this SoC. */
@@ -131,6 +129,8 @@ int main()
         CHECK(unsurveyed.init(A830SmmuBoardConfig(model,host,&status))==kIOReturnSuccess && !unsurveyed.programmer());
         ++cases;
     }
+    CHECK(!fixture.live.empty() && fixture.live_multi.empty() && fixture.live_imports.empty());
+    fixtureDiscardRetained();   /* NativeAdrenoGmuContext retains every resource on every outcome (no teardown) */
     std::printf("PASS: %u GMU context cases with the A830Smmu programmer (CB2, slot 1, SID 5, ASID 3) over the hypervisor-emulated "
         "SMMU model: complete bring-up with the GMU memory mapped, moved slot, dropped TCR write, map-hook failure, refusals\n",cases);
 }

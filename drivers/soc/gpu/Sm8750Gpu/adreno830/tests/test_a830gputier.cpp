@@ -170,7 +170,7 @@ int main() {
   CHECK(bootArgMode("sm8750-dpu=2 sm8750-gpu-tier=1") == 1); CHECK(!bootArgMode("sm8750-gpu-tier=0"));
   CHECK(!bootArgMode("sm8750-gpu-tier=1 sm8750-gpu-tier=0")); CHECK(bootArgMode("sm8750-gpu-tier=0 sm8750-gpu-tier=1") == 1);
   CHECK(!bootArgMode("sm8750-gpu-tier=11")); CHECK(!bootArgMode("sm8750-gpu-tiers=1")); CHECK(!bootArgMode("xpiano-gpu-tier=1"));
-  CHECK(bootArgMode("sm8750-gpu-tier=1\tpiano-gpu-tier=2  ") == 2);
+  CHECK(bootArgMode("sm8750-gpu-tier=1\tsm8750-gpu-tier=2  ") == 2);
   CHECK(bootArgMode("sm8750-gpu-tier=2 sm8750-gpu-tier=") == 0);
   CHECK(bootArgMode("sm8750-gpu-tier=2 sm8750-gpu-tier=1") == 1);
   CHECK(!eligible(0, kSlab) && !eligible(1, kSlab - kPage) && eligible(1, kSlab) && eligible(2, kPage));

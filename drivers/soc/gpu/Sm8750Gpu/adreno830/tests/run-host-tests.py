@@ -2,28 +2,33 @@
 # SPDX-License-Identifier: MIT
 """Run the Adreno830 host tests (IMPLEMENTATION_PLAN 0.3 C1).
 
-Every test is compiled with xcrun clang/clang++ -O2 -Wall -Wextra -Werror -fsanitize=address,undefined against host
-doubles: IOKit/IOTypes.h and the other kernel headers the driver includes are replaced by tests/XnuMemoryFixture.h (and
-kern/clock.h by tests/Adreno830HostClock.h). Each test must exit 0 and print its PASS line; known tests must print exactly
-the pinned line. Tests not in the table (new modules) are discovered: tests/test_sm8750_<name>.c is built with the
-platform/sm8750 sources whose name contains <name> (or all of them), tests/test_<name>.cpp with the repository sources
-named like <name>; a test may instead list its sources in a comment line "host-test: <path> <path> ...".
-Paths starting with kits/ in that line are relative to --unixnu.
+Every test is compiled with ${CC:-cc}/${CXX:-c++} -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
+against host doubles: IOKit/IOTypes.h and the other kernel headers the driver includes are replaced by
+tests/XnuMemoryFixture.h (and kern/clock.h by tests/Adreno830HostClock.h). Each test must exit 0 and print its PASS
+line; known tests must print exactly the pinned line. Tests not in the table (new modules) are discovered:
+tests/test_sm8750_<name>.c is built with the platform/sm8750 (or drivers/common/scm) sources whose name contains
+<name> (or all platform/sm8750 sources), tests/test_<name>.cpp with the repository sources named like <name>; a test
+may instead list its sources in a comment line "host-test: <path> <path> ...". Paths starting with kits/ in that line
+are relative to --unixnu and paths starting with drivers/ are relative to the repository root.
 With a UniXNU build tree (--tree, or found under --unixnu), every kernel object is also compiled with the tree's real
 XNU compile records and the archive symbols are checked (scripts/build-adreno830.py into build/host-tests/kernel).
 The two GPU tier tests use -O1 -g -fno-sanitize-recover=all, including their linked host objects.
 """
 import argparse
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = ROOT.parents[4]
+COMMON = ROOT.parents[3] / 'common'
 TESTS = ROOT / 'tests'
-FLAGS = ['-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
-TIER_FLAGS = ['-O1', '-g', *FLAGS[1:], '-fno-sanitize-recover=all']
+FLAGS = ['-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+TIER_FLAGS = ['-O1', '-g', *FLAGS[1:]]
 TIER_TESTS = {'test_a830gputier', 'test_tier_boalloc'}
 # ArmSmmu4K (the static builder) and ArmSmmu4KPaged (the on-demand tables, GPU-PAGED P0a): test_pagedvm compares them.
 SMMU_HOST = ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams', 'ArmSmmu4K', 'ArmSmmu4KPaged']
@@ -53,14 +58,14 @@ KNOWN = {
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
     'test_userclient': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
         'PASS: 22 user-client blocks over software SMMU/CP peers: transaction with wait_fence validated against the ring (no '
-        'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
-        'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
-        'app never takes a large one), terms per process (the render server\'s in any slot), per-name rows (an idle row without '
-        'hangs given up), the grant and large-client lists and the open policy with the hang refusal, capacity 256..16384 and the '
-        'render server\'s reserve (mapping records, table ranges, BO pool), imports with direction-split maintenance, M9 scanout '
-        'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock outside the '
-        'pool), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
-        'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object', 'M7/M9/M10'),
+        'CPU wait), per-connection faults with FAR attribution, 4/16/2 GiB client windows and per-window object cap, slot '
+        'choice (render server in slot 0, dedicated decoder slot, largest free window first), terms and role flags (the render '
+        'server\'s in any slot), per-name rows (an idle row without hangs given up), open policy (device loss only) and M9 '
+        'handoff methods, capacity 256..16384 and the render server\'s reserve (mapping records, table ranges, BO pool), '
+        'imports with direction-split maintenance, M9 scanout import, FIFO handle quarantine (4096) and slot encoding, '
+        'ring-full retry vs Busy, M10 lock use (no Memory lock outside the pool), dispatch sizes, refusals, teardown, device '
+        'info, two clients, late scope, retire, contiguous fallback, poisoned commit, CPU leases, queues, connection bytes by '
+        'kind, teardown past a refused object', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
         '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 8 audit findings; '
@@ -97,7 +102,7 @@ KNOWN = {
         'after, LPAC on the enabled bank, TTBR1 guard as ASID|table, fault before disable, 5 poisoning failures', 'M2'),
     # test_gmuctx includes ../A830Smmu.cpp itself: A830Smmu.cpp must not be listed here.
     'test_gmuctx': (CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoGmuMemory.cpp', 'NativeAdrenoSmmuContext.cpp',
-                    'NativeAdrenoGmuContext.cpp'], ['smmu', 'mmio'],
+                    'NativeAdrenoGmuContext.cpp'], ['smmu'],
         'PASS: 5 GMU context cases with the A830Smmu programmer (CB2, slot 1, SID 5, ASID 3) over the hypervisor-emulated '
         'SMMU model: complete bring-up with the GMU memory mapped, moved slot, dropped TCR write, map-hook failure, refusals',
         'M2/M3'),
@@ -129,6 +134,14 @@ EXPECTED_FAIL = {}
 RETIRED = {}
 
 
+def cc():
+    return shlex.split(os.environ.get('CC') or 'cc')
+
+
+def cxx():
+    return shlex.split(os.environ.get('CXX') or 'c++')
+
+
 def run(command, **kw):
     return subprocess.run([str(c) for c in command], capture_output=True, text=True, **kw)
 
@@ -145,7 +158,8 @@ class Runner:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('#include "XnuMemoryFixture.h"\n')
         (includes / 'kern/clock.h').write_text('#include "Adreno830HostClock.h"\n')
-        self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', ROOT.parents[1] / 'include'] + (['-DADRENO830_MACOS'] if args.macos else [])
+        self.includes = ['-I', includes, '-I', TESTS, '-I', ROOT, '-I', COMMON / 'include', '-I', COMMON / 'scm'] + (
+            ['-DADRENO830_MACOS'] if args.macos else [])
         self.objects = {}
 
     def host_objects(self, kinds, flags):
@@ -158,7 +172,7 @@ class Runner:
                     source = self.out / 'proc-host.c'
                     source.write_text('int proc_selfpid(void);\nint proc_selfpid(void) {return 100;}\n')
                     obj = self.out / f'proc{suffix}'
-                    result_ = run(['xcrun', 'clang', '-std=c11', *flags, '-c', source, '-o', obj])
+                    result_ = run([*cc(), '-std=c11', *flags, '-c', source, '-o', obj])
                     if result_.returncode:
                         raise SystemExit(f'host double proc_selfpid: {result_.stderr[-2000:]}')
                     self.objects[key] = [obj]
@@ -169,7 +183,7 @@ class Runner:
                 built = []
                 for stem in stems:
                     obj = self.out / f'{stem}{suffix}'
-                    result_ = run(['xcrun', 'clang', '-std=c11', *flags, '-c', kit / f'{stem}.c', '-o', obj])
+                    result_ = run([*cc(), '-std=c11', *flags, '-c', kit / f'{stem}.c', '-o', obj])
                     if result_.returncode:
                         raise SystemExit(f'host kit {stem}: {result_.stderr[-2000:]}')
                     built.append(obj)
@@ -186,17 +200,17 @@ class Runner:
         includes = self.includes + ['-I', self.kits / 'ArmSmmu4K', '-I', self.kits / 'AdrenoPM4',
                                     '-I', self.kits / 'AdrenoFirmware', '-I', ROOT / 'platform/sm8750']
         if test.suffix == '.c' and not cpp_sources:
-            command = ['xcrun', 'clang', '-std=c11', *flags, '-I', ROOT / 'platform/sm8750', '-I', TESTS, test, *c_sources,
-                       '-o', binary]
+            command = [*cc(), '-std=c11', *flags, '-I', ROOT / 'platform/sm8750', '-I', COMMON / 'include',
+                       '-I', COMMON / 'scm', '-I', TESTS, test, *c_sources, '-o', binary]
         else:
             for source in c_sources:
                 obj = self.out / f'{name}-{source.stem}.o'
-                result = run(['xcrun', 'clang', '-std=c11', *flags, *includes, '-c', source, '-o', obj])
+                result = run([*cc(), '-std=c11', *flags, *includes, '-c', source, '-o', obj])
                 if result.returncode:
                     return None, result.stdout + result.stderr
                 objects.append(obj)
             std = '-std=c++17' if name == 'test_vm_alias' else '-std=c++23'
-            command = ['xcrun', 'clang++', std, *flags, '-DADRENO830_HOST_TEST', *includes, *cpp_sources, test, *objects,
+            command = [*cxx(), std, *flags, '-pthread', '-DADRENO830_HOST_TEST', *includes, *cpp_sources, test, *objects,
                        '-o', binary]
         result = run(command)
         if result.returncode:
@@ -232,12 +246,21 @@ def discovered_sources(test, unixnu):
     text = test.read_text(errors='replace')
     directive = re.search(r'host-test:\s*([^\n*]+)', text)
     if directive:
-        return [(unixnu if item.startswith('kits/') else ROOT) / item for item in directive.group(1).split()]
+        resolved = []
+        for item in directive.group(1).split():
+            if item.startswith('kits/'):
+                resolved.append(unixnu / item)
+            elif item.startswith('drivers/'):
+                resolved.append(REPO / item)
+            else:
+                resolved.append(ROOT / item)
+        return resolved
     name = test.stem.removeprefix('test_')
     if name.startswith('sm8750_'):
         token = name.removeprefix('sm8750_').replace('_', '')
         platform = sorted((ROOT / 'platform/sm8750').glob('*.c'))
-        matched = [p for p in platform if token in p.stem.lower()]
+        candidates = platform + sorted((COMMON / 'scm').glob('*.c'))
+        matched = [p for p in candidates if token in p.stem.lower()]
         return matched or platform
     token = name.replace('_', '')
     return [p for p in sorted(ROOT.glob('*.cpp')) if p.stem.lower().removeprefix('nativeadreno') == token
@@ -257,7 +280,7 @@ RECORD = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOP
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--unixnu', type=Path, default=ROOT.parent / 'UniXNU', help='UniXNU checkout (kits, build trees)')
+    parser.add_argument('--unixnu', type=Path, default=ROOT.parent, help='tree containing kits/ (default: Sm8750Gpu)')
     parser.add_argument('--firmware', type=Path, help='directory with the gen80000 images (test_sha256 per image)')
     parser.add_argument('--pins', type=Path, help='firmware pins (default: <firmware>/../../../scripts/data/sm8750-gpu-inputs.json)')
     parser.add_argument('--tree', type=Path, help='UniXNU build tree for the kernel-object check (default: found under --unixnu)')
@@ -267,9 +290,13 @@ def main():
     parser.add_argument('names', nargs='*', help='run only these tests (e.g. test_status)')
     args = parser.parse_args()
     tests = sorted(TESTS.glob('test_*.c*'))
-    unknown_skips = sorted(set(args.skip) - {test.stem for test in tests})
+    known_names = {test.stem for test in tests}
+    unknown_skips = sorted(set(args.skip) - known_names)
     if unknown_skips:
         parser.error('unknown tests to skip: ' + ', '.join(unknown_skips))
+    unknown_names = sorted(set(args.names) - known_names)
+    if unknown_names:
+        parser.error('unknown tests: ' + ', '.join(unknown_names))
     runner = Runner(args)
     for test in tests:
         name = test.stem

@@ -49,11 +49,19 @@ static void failureSnapshots()
     CHECK(std::strstr(residency_line,"largest-vm-hole=18446744073709551615"));
 }
 
+static bool windowsStayBelow4GLines(const NativeAdrenoClientWindow *w)
+{
+    for(unsigned i=0;i<NativeAdrenoMaxClients;++i)
+        if(w[i].bytes && (w[i].start>>32)!=((w[i].start+w[i].bytes-1)>>32))return false;
+    return true;
+}
+
 static void windows()
 {
     const NativeAdrenoClientWindow *w=NativeAdrenoClientWindowsFor(0x20000000ull+0x3DFFFE000ull);
     CHECK(w==NativeAdrenoClientWindows16G && NativeAdrenoClientWindowsValid(w,0x20000000ull,0x3FFFFE000ull));
-    CHECK(NativeAdrenoClientWindowsEnd(w)==0x3FFFFE000ull && NativeAdrenoClientWindowsStayBelowLines(w));
+    CHECK(windowsStayBelow4GLines(w) && windowsStayBelow4GLines(NativeAdrenoClientWindows4G));
+    CHECK(NativeAdrenoClientWindowsEnd(w)==0x3FFFFE000ull && NativeAdrenoClientWindowCount(w)==30);
     CHECK(w[0].start==0x20000000ull && w[0].start+w[0].bytes==0x100000000ull);   /* the render server: 3.5 GiB up to 4 GiB */
     for(unsigned s=1;s<=NativeAdrenoLargeSlots;++s)CHECK(w[s].bytes==0x30000000ull && w[s].start==0x100000000ull+(s-1)*0x30000000ull);
     for(unsigned s=NativeAdrenoLargeSlots+1;s<=NativeAdrenoDecoderSlot;++s) {
@@ -71,33 +79,34 @@ static void windows()
     CHECK(!NativeAdrenoDecoderClient(true,"com.apple.coremedia.videodecoder.other"));
     CHECK(!NativeAdrenoDecoderClient(true,nullptr));
     CHECK(!w[30].bytes && !w[31].bytes);
-    /* The render server, large clients and listed clients cannot borrow the decoder window. */
+    /* Slot 0 is the render server's, the decoder takes its dedicated slot, everyone else gets the largest free non-decoder window. */
     bool taken[NativeAdrenoMaxClients]={};
-    CHECK(NativeAdrenoClientSlotFor(true,false,true,w,taken)==0 && NativeAdrenoClientSlotFor(false,true,true,w,taken)==1);
-    CHECK(NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==NativeAdrenoDecoderSlot);
-    CHECK(NativeAdrenoClientSlotFor(false,false,false,NativeAdrenoClientWindows4G,taken,true)==4);
+    CHECK(NativeAdrenoClientSlotFor(true,w,taken)==0 && NativeAdrenoClientSlotFor(false,w,taken)==1);
+    CHECK(NativeAdrenoClientSlotFor(false,w,taken,true)==NativeAdrenoDecoderSlot);
+    CHECK(NativeAdrenoClientSlotFor(false,NativeAdrenoClientWindows4G,taken,true)==1);
     taken[NativeAdrenoDecoderSlot]=true;
-    CHECK(NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==4);
+    CHECK(NativeAdrenoClientSlotFor(false,w,taken,true)==1);
     taken[NativeAdrenoDecoderSlot]=false;
     taken[0]=true;
     unsigned count=0,last=0;
-    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,false,false,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {++count;last=s;}
-    /* 2026-11-22 (GPU-SLOTS): 23 small (the keep is 2) and then large 1 and 2 (the last large one kept): 25 apps, not 21. */
-    CHECK(count==25 && last==2 && NativeAdrenoClientSmallFree(w,taken)==2 && taken[1] && taken[2] && !taken[3]);
-    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,false,true,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {
-        CHECK(s!=NativeAdrenoDecoderSlot);
+    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {
+        CHECK(s!=NativeAdrenoDecoderSlot && s);
+        ++count;last=s;
     }
-    CHECK(taken[3] && !NativeAdrenoClientSmallFree(w,taken));   /* the listed: the kept two, then large 3 */
-    CHECK(NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==NativeAdrenoDecoderSlot);
+    CHECK(count==28 && last==28 && !NativeAdrenoClientSmallFree(w,taken) && taken[1] && taken[2] && taken[3]);
+    CHECK(NativeAdrenoClientSlotFor(false,w,taken,true)==NativeAdrenoDecoderSlot);
+    CHECK(NativeAdrenoClientRoleFlags(true,false,w,0)==NativeAdrenoDeviceRenderServer);
+    CHECK(NativeAdrenoClientRoleFlags(false,true,w,NativeAdrenoDecoderSlot)==NativeAdrenoDeviceLargeClient);
+    CHECK(NativeAdrenoClientRoleFlags(false,false,w,1)==NativeAdrenoDeviceLargeClient && !NativeAdrenoClientRoleFlags(false,false,w,4));
     /* The windows' sum: the client range less the gaps under the 8 and 12 GiB lines (slot 0 ends on 4 GiB, no gap there). */
     uint64_t total=0;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)total+=w[s].bytes;
     CHECK(total==0x3FFFFE000ull-0x20000000ull-(0x200000000ull-0x1F4000000ull)-(0x300000000ull-0x2F0000000ull));
 }
 
-/* 2026-11-22 (GPU-SLOTS): the 64 GiB aperture's table (pagani-gpu-va=64): 59 windows of the 64 slots. WindowServer's 3.5 GiB, large 1 at
- * 2 GiB and 2-3 at 1 GiB, 54 ordinary 1 GiB windows from 8 GiB, the decoder's 1.5 GiB at the top; every window inside one 4 GiB block,
- * every address attributed; the slot choice: 52 apps in ordinary windows (2 kept), then two large ones borrowed; the decoder its own. */
+/* The 64 GiB aperture's table (pagani-gpu-va=64): 59 windows of the 64 slots. WindowServer's 3.5 GiB, large 1 at 2 GiB
+ * and 2-3 at 1 GiB, 54 ordinary 1 GiB windows from 8 GiB, the decoder's 1.5 GiB at the top; every address attributed;
+ * slot choice gives the largest free non-decoder window (slot 1 first, then slots 2..57 in order). */
 static void windows64()
 {
     const NativeAdrenoClientWindow *w=NativeAdrenoClientWindowsFor(0x20000000ull+0xFE0000000ull);
@@ -106,7 +115,7 @@ static void windows64()
     CHECK(NativeAdrenoMaxClients==64 && NativeAdrenoSubmitRanges==64 && NativeAdrenoSubmitJobs==76);
     CHECK(NativeAdrenoClientWindowsValid(w,0x20000000ull,0xFFFFFE000ull) && !NativeAdrenoClientWindowsValid(w,0x20000000ull,0xFFFFFD000ull));
     CHECK(NativeAdrenoClientWindowsEnd(w)==0xFFFFFE000ull && NativeAdrenoClientWindowsEnd(w)<=(UINT64_C(1)<<36) &&
-          NativeAdrenoClientWindowsStayBelowLines(w) && NativeAdrenoClientWindowCount(w)==59);
+          windowsStayBelow4GLines(w) && NativeAdrenoClientWindowCount(w)==59);
     CHECK(w[0].start==0x20000000ull && w[0].bytes==0xE0000000ull);
     CHECK(w[1].start==0x100000000ull && w[1].bytes==2ull<<30 && w[2].start==0x180000000ull && w[2].bytes==1ull<<30 &&
           w[3].start==0x1C0000000ull && w[3].bytes==1ull<<30);
@@ -119,88 +128,79 @@ static void windows64()
               (!s || w[s].start>=w[s-1].start+w[s-1].bytes));
     CHECK(NativeAdrenoClientSlotAt(w,0x1FFFF000)==NativeAdrenoMaxClients && NativeAdrenoClientSlotAt(w,0xF80000000ull)==NativeAdrenoMaxClients &&
           NativeAdrenoClientSlotAt(w,0xFFFFFE000ull)==NativeAdrenoMaxClients && NativeAdrenoClientSlotAt(w,0x1000000000ull)==NativeAdrenoMaxClients);
-    CHECK(NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot64G) && !NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot) &&
-          NativeAdrenoListedSmallKeep(w)==2);
+    CHECK(NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot64G) && !NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot));
     bool taken[NativeAdrenoMaxClients]={};
-    CHECK(NativeAdrenoClientSlotFor(true,false,true,w,taken)==0 && NativeAdrenoClientSlotFor(false,true,true,w,taken)==1 &&
-          NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==NativeAdrenoDecoderSlot64G &&
-          NativeAdrenoClientSlotFor(false,false,false,w,taken)==4 && NativeAdrenoClientSlotFor(false,false,true,w,taken)==4);
-    taken[0]=taken[1]=taken[NativeAdrenoDecoderSlot64G]=true;   /* WindowServer, iconservicesagent, the decoder */
+    CHECK(NativeAdrenoClientSlotFor(true,w,taken)==0 && NativeAdrenoClientSlotFor(false,w,taken)==1 &&
+          NativeAdrenoClientSlotFor(false,w,taken,true)==NativeAdrenoDecoderSlot64G);
+    taken[0]=taken[1]=taken[NativeAdrenoDecoderSlot64G]=true;
     unsigned count=0,last=0;
-    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,false,false,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {
+    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {
         CHECK(s!=NativeAdrenoDecoderSlot64G && s);
         ++count;last=s;
     }
-    CHECK(count==52+1 && last==2 && NativeAdrenoClientSmallFree(w,taken)==2 && !taken[3]);   /* 52 ordinary, large 2; 3 kept */
-    CHECK(NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==NativeAdrenoMaxClients);   /* the decoder slot is taken: as an app */
-    CHECK(NativeAdrenoClientSlotFor(false,true,true,w,taken)==3);   /* the large list's kept one */
-    count=0;
-    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,false,true,w,taken))<NativeAdrenoMaxClients;taken[s]=true)++count;
-    CHECK(count==3 && !NativeAdrenoClientSmallFree(w,taken));   /* the listed: the kept two, then large 3 */
+    CHECK(count==56 && last==57 && !NativeAdrenoClientSmallFree(w,taken) && taken[2] && taken[3]);
+    CHECK(NativeAdrenoClientSlotFor(false,w,taken,true)==NativeAdrenoMaxClients);
+    CHECK(NativeAdrenoClientRoleFlags(false,false,w,1)==NativeAdrenoDeviceLargeClient && !NativeAdrenoClientRoleFlags(false,false,w,2));
     uint64_t total=0;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)total+=w[s].bytes;
     CHECK(total==0xE0000000ull+(4ull<<30)+54*(1ull<<30)+(1536ull<<20)-8192);
 }
 
-/* 2026-11-25 (gpu/slots2): the 256 GiB aperture's table (pagani-gpu-va=256, paged mode): all 64 slots have a window. Slots 0-3 as in the
- * 64 GiB table, 59 ordinary 4 GiB windows on 4 GiB lines from 8 GiB (slot 62 ends at 244 GiB), the decoder's 1.5 GiB at the top below
- * the 8 KiB guard; every window inside one 4 GiB block, every address attributed; the per-object limit 1 GiB but in slot 0; the slot
- * choice: 57 apps in ordinary windows (2 kept), then two large ones borrowed; the decoder its own (slot 63). */
-static void windows256()
+/* The 512 GiB aperture's table (pagani-gpu-va=512, paged mode): all 64 slots have a window. Slot 0 [0.5, 64) GiB,
+ * large overflow slots 1-3 at 4 GiB each, 59 ordinary 7 GiB windows from 76 GiB, decoder's 1.5 GiB at slot 63;
+ * ordinary 7 GiB slots are handed out before the 4 GiB overflow slots. */
+static void windows512()
 {
-    const NativeAdrenoClientWindow *w=NativeAdrenoClientWindowsFor(0x20000000ull+0x3FE0000000ull);
-    CHECK(w==NativeAdrenoClientWindows256G && NativeAdrenoClientWindowsFor(0x1000000000ull)==NativeAdrenoClientWindows64G &&
-          NativeAdrenoClientWindowsFor(0x1000001000ull)==NativeAdrenoClientWindows256G);
-    CHECK(NativeAdrenoClientWindowsValid(w,0x20000000ull,0x3FFFFFE000ull) && !NativeAdrenoClientWindowsValid(w,0x20000000ull,0x3FFFFFD000ull));
-    CHECK(NativeAdrenoClientWindowsEnd(w)==0x3FFFFFE000ull && NativeAdrenoClientWindowsEnd(w)<=(UINT64_C(1)<<38) &&
-          NativeAdrenoClientWindowsEnd(w)>(UINT64_C(1)<<37) && NativeAdrenoClientWindowsStayBelowLines(w) &&
-          NativeAdrenoClientWindowCount(w)==64);
-    for(unsigned s=0;s<=NativeAdrenoLargeSlots;++s)
-        CHECK(w[s].start==NativeAdrenoClientWindows64G[s].start && w[s].bytes==NativeAdrenoClientWindows64G[s].bytes);
-    for(unsigned s=NativeAdrenoLargeSlots+1;s<NativeAdrenoDecoderSlot256G;++s)
-        CHECK(w[s].start==0x200000000ull+uint64_t(s-4)*(4ull<<30) && w[s].bytes==4ull<<30 && !(w[s].start&((4ull<<30)-1)));
-    CHECK(w[62].start==0x3C00000000ull && w[62].start+w[62].bytes==0x3D00000000ull);
-    CHECK(NativeAdrenoDecoderSlot256G==63 && w[63].start==0x3FA0000000ull && w[63].bytes==(1536ull<<20)-8192);
+    const NativeAdrenoClientWindow *w=NativeAdrenoClientWindowsFor(0x20000000ull+0x7FE0000000ull);
+    CHECK(w==NativeAdrenoClientWindows512G && NativeAdrenoClientWindowsFor(0x1000000000ull)==NativeAdrenoClientWindows64G &&
+          NativeAdrenoClientWindowsFor(0x1000001000ull)==NativeAdrenoClientWindows512G);
+    CHECK(NativeAdrenoClientWindowsValid(w,0x20000000ull,0x7FFFFFE000ull) && !NativeAdrenoClientWindowsValid(w,0x20000000ull,0x7FFFFFD000ull));
+    CHECK(NativeAdrenoClientWindowsEnd(w)==0x7FFFFFE000ull && NativeAdrenoClientWindowsEnd(w)<=(UINT64_C(1)<<39) &&
+          NativeAdrenoClientWindowsEnd(w)>(UINT64_C(1)<<38) && NativeAdrenoClientWindowCount(w)==64);
+    CHECK(w[0].start==0x20000000ull && w[0].start+w[0].bytes==NativeAdrenoRenderWindowEnd512G);
+    CHECK(!windowsStayBelow4GLines(w) && (w[0].start>>32)!=((w[0].start+w[0].bytes-1)>>32));
+    for(unsigned s=1;s<=NativeAdrenoLargeSlots;++s)
+        CHECK(w[s].start==NativeAdrenoRenderWindowEnd512G+uint64_t(s-1)*NativeAdrenoLargeWindow512G && w[s].bytes==NativeAdrenoLargeWindow512G);
+    const uint64_t ordinary=NativeAdrenoRenderWindowEnd512G+NativeAdrenoLargeSlots*NativeAdrenoLargeWindow512G;
+    for(unsigned s=NativeAdrenoLargeSlots+1;s<NativeAdrenoDecoderSlot512G;++s)
+        CHECK(w[s].start==ordinary+uint64_t(s-4)*NativeAdrenoOrdinaryWindow512G && w[s].bytes==NativeAdrenoOrdinaryWindow512G);
+    CHECK(w[62].start+w[62].bytes==UINT64_C(489)<<30);
+    CHECK(NativeAdrenoDecoderSlot512G==63 && w[63].start==0x7FA0000000ull && w[63].bytes==(1536ull<<20)-8192);
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
         CHECK(NativeAdrenoClientSlotAt(w,w[s].start)==s && NativeAdrenoClientSlotAt(w,w[s].start+w[s].bytes-1)==s &&
               (!s || w[s].start>=w[s-1].start+w[s-1].bytes));
-    CHECK(NativeAdrenoClientSlotAt(w,0x1FFFF000)==NativeAdrenoMaxClients && NativeAdrenoClientSlotAt(w,0x3D00000000ull)==NativeAdrenoMaxClients &&
-          NativeAdrenoClientSlotAt(w,0x3FFFFFE000ull)==NativeAdrenoMaxClients && NativeAdrenoClientSlotAt(w,0x4000000000ull)==NativeAdrenoMaxClients);
-    /* The per-object limit: 1 GiB in every slot but the render server's (whose window's 3.5 GiB stays its limit); none on the other tables. */
-    CHECK(!NativeAdrenoClientObjectLimit(w,0) && NativeAdrenoClientObjectLimit(w,NativeAdrenoMaxClients)==0);
-    for(unsigned s=1;s<NativeAdrenoMaxClients;++s)CHECK(NativeAdrenoClientObjectLimit(w,s)==1ull<<30);
-    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)
-        CHECK(!NativeAdrenoClientObjectLimit(NativeAdrenoClientWindows64G,s) && !NativeAdrenoClientObjectLimit(NativeAdrenoClientWindows16G,s));
-    CHECK(NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot256G) && !NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot64G) &&
-          !NativeAdrenoIsDecoderSlot(NativeAdrenoClientWindows64G,NativeAdrenoDecoderSlot256G) && NativeAdrenoListedSmallKeep(w)==2);
+    CHECK(NativeAdrenoClientSlotAt(w,0x1FFFF000)==NativeAdrenoMaxClients && NativeAdrenoClientSlotAt(w,UINT64_C(489)<<30)==NativeAdrenoMaxClients &&
+          NativeAdrenoClientSlotAt(w,0x7FFFFFE000ull)==NativeAdrenoMaxClients && NativeAdrenoClientSlotAt(w,0x8000000000ull)==NativeAdrenoMaxClients);
+    for(unsigned s=1;s<NativeAdrenoDecoderSlot512G;++s)CHECK(!NativeAdrenoClientRoleFlags(false,false,w,s));
+    CHECK(NativeAdrenoClientRoleFlags(true,false,w,0)==NativeAdrenoDeviceRenderServer &&
+          NativeAdrenoClientRoleFlags(false,false,w,NativeAdrenoDecoderSlot512G)==NativeAdrenoDeviceLargeClient);
+    CHECK(NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot512G) && !NativeAdrenoIsDecoderSlot(w,NativeAdrenoDecoderSlot64G) &&
+          !NativeAdrenoIsDecoderSlot(NativeAdrenoClientWindows64G,NativeAdrenoDecoderSlot512G));
     bool taken[NativeAdrenoMaxClients]={};
-    CHECK(NativeAdrenoClientSlotFor(true,false,true,w,taken)==0 && NativeAdrenoClientSlotFor(false,true,true,w,taken)==1 &&
-          NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==NativeAdrenoDecoderSlot256G &&
-          NativeAdrenoClientSlotFor(false,false,false,w,taken)==4 && NativeAdrenoClientSlotFor(false,false,true,w,taken)==4);
-    taken[0]=taken[1]=taken[NativeAdrenoDecoderSlot256G]=true;   /* WindowServer, iconservicesagent, the decoder */
+    CHECK(NativeAdrenoClientSlotFor(true,w,taken)==0 && NativeAdrenoClientSlotFor(false,w,taken)==4 &&
+          NativeAdrenoClientSlotFor(false,w,taken,true)==NativeAdrenoDecoderSlot512G);
+    taken[0]=taken[NativeAdrenoDecoderSlot512G]=true;
     unsigned count=0,last=0;
-    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,false,false,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {
-        CHECK(s!=NativeAdrenoDecoderSlot256G && s);
+    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,w,taken))<NativeAdrenoMaxClients;taken[s]=true) {
+        CHECK(s!=NativeAdrenoDecoderSlot512G && s);
+        if(count<59)CHECK(s==4+count);
+        else CHECK(s==1+(count-59));
         ++count;last=s;
     }
-    CHECK(count==57+1 && last==2 && NativeAdrenoClientSmallFree(w,taken)==2 && !taken[3]);   /* 57 ordinary, large 2; 3 kept */
-    CHECK(NativeAdrenoClientSlotFor(false,false,false,w,taken,true)==NativeAdrenoMaxClients);
-    CHECK(NativeAdrenoClientSlotFor(false,true,true,w,taken)==3);
-    count=0;
-    for(unsigned s;(s=NativeAdrenoClientSlotFor(false,false,true,w,taken))<NativeAdrenoMaxClients;taken[s]=true)++count;
-    CHECK(count==3 && !NativeAdrenoClientSmallFree(w,taken));
+    CHECK(count==62 && last==3 && !NativeAdrenoClientSmallFree(w,taken) && taken[1] && taken[2] && taken[3]);
+    CHECK(NativeAdrenoClientSlotFor(false,w,taken,true)==NativeAdrenoMaxClients);
     uint64_t total=0;
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)total+=w[s].bytes;
-    CHECK(total==0xE0000000ull+(4ull<<30)+59*(4ull<<30)+(1536ull<<20)-8192);
+    CHECK(total==(NativeAdrenoRenderWindowEnd512G-0x20000000ull)+3*NativeAdrenoLargeWindow512G+59*NativeAdrenoOrdinaryWindow512G+(1536ull<<20)-8192);
 }
 
 static void refusalLines()
 {
     char line[NativeAdrenoMapLineBytes];
     auto says=[&](const NativeAdrenoMapRefusal &r,const char *text) {
-        NativeAdrenoMapRefusalLine(line,sizeof line,r);
+        const int n=NativeAdrenoMapRefusalLine(line,sizeof line,r);
         if(std::strcmp(line,text))std::fprintf(stderr,"got  \"%s\"\nwant \"%s\"\n",line,text);
-        return !std::strcmp(line,text) && std::strlen(line)<NativeAdrenoMapLineBytes;
+        return n>0 && !std::strcmp(line,text) && std::strlen(line)<NativeAdrenoMapLineBytes;
     };
     CHECK(says({NativeAdrenoMapWhyWindow,0xE0001000ull,0x100000,0x100000000ull,0x11C000000ull,{},false},
                "BoMap refused: iova 0xe0001000 + 1024 KiB ends past this connection's window 0x100000000-0x11c000000"));
@@ -226,8 +226,8 @@ static void refusalLines()
     /* Every reason at its widest stays inside the ring's line. */
     for(uint8_t why=NativeAdrenoVmWhyNone;why<=NativeAdrenoVmWhyNotReady;++why) {
         NativeAdrenoMapRefusal r{NativeAdrenoMapWhyVm,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,{why,UINT64_MAX,UINT64_MAX,UINT64_MAX,nullptr},false};
-        NativeAdrenoMapRefusalLine(line,sizeof line,r);
-        CHECK(std::strlen(line)<NativeAdrenoMapLineBytes && !std::strncmp(line,"BoMap refused by the VM: ",25));
+        CHECK(NativeAdrenoMapRefusalLine(line,sizeof line,r)>0 && std::strlen(line)<NativeAdrenoMapLineBytes &&
+              !std::strncmp(line,"BoMap refused by the VM: ",25));
     }
 }
 
@@ -270,11 +270,12 @@ static void allocLines()
 static void accounting()
 {
     char line[NativeAdrenoMapLineBytes];
-    NativeAdrenoVaTotalsLine(line,sizeof line,5316,32768,231002,524288,1795,936,1024,701);
+    CHECK(NativeAdrenoVaTotalsLine(line,sizeof line,5316,32768,231002,524288,1795,936,1024,701)>0);
     CHECK(!std::strcmp(line,"va/map: VM 5316/32768 records, 231002/524288 ranges (44.0%), 1795 MiB mapped; pool 936/1024 MiB, 701 MiB outside it"));
-    NativeAdrenoVaTotalsLine(line,sizeof line,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX);
+    volatile uint64_t u64max=UINT64_MAX;volatile uint32_t u32max=UINT32_MAX;
+    CHECK(NativeAdrenoVaTotalsLine(line,sizeof line,u64max,u64max,u64max,u64max,u64max,u32max,u32max,u32max)>=int(sizeof line));
     CHECK(std::strlen(line)<NativeAdrenoMapLineBytes);
-    NativeAdrenoVaTotalsLine(line,sizeof line,0,32768,0,0,0,0,0,0);
+    CHECK(NativeAdrenoVaTotalsLine(line,sizeof line,0,32768,0,0,0,0,0,0)>0);
     CHECK(!std::strncmp(line,"va/map: VM 0/32768 records, 0/0 ranges (0.0%)",45));
     char entry[64];
     NativeAdrenoMapUsage ws{3120,150123,1153ull<<20,0x20000000ull,0xE0000000ull,0x20000000ull+(1290ull<<20)};
@@ -356,7 +357,7 @@ static void submitLines()
 int main()
 {
 #ifdef ADRENO830_MACOS
-    failureSnapshots();windows();windows64();windows256();
+    failureSnapshots();windows();windows64();windows512();
     refusalLines();
     submitLines();
     allocLines();
@@ -364,8 +365,8 @@ int main()
     sizeLines();
     eventCounts();
     std::printf("PASS: macOS GPU address space: the 16 GiB windows (3.5 GiB render server, 768 MiB large, 320 MiB small, none across 4 GiB), "
-                "the 64 GiB windows (59 of 64 slots: 54 ordinary 1 GiB, large 2/1/1 GiB, apps borrow large but the last), "
-                "the 256 GiB windows (64 slots: 59 ordinary 4 GiB on 4 GiB lines, 1 GiB per-object limit but slot 0, the decoder's 63), "
+                "the 64 GiB windows (59 of 64 slots: 54 ordinary 1 GiB, large 2/1/1 GiB), "
+                "the 512 GiB windows (64 slots: 63.5 GiB render server, 59 ordinary 7 GiB, 3 overflow 4 GiB, the decoder's 63), "
                 "BoMap, BoAlloc, BoImport and Submit refusal lines for every reason within the ring's line, the address-space totals and "
                 "per-connection lines, the objects by size, failure counts per process (%u checks)\n",checks);
 #else

@@ -45,8 +45,8 @@ static bool validBinding(const NativeAdrenoVmRegion &r,unsigned upper)
 /* The VM lock (ARCHITECTURE 5.4, M10): page-table updates and their TLB synchronization. A wait for it goes to the call meter on the
  * VM's own clock: a submission holding the Ring lock waits here for another process's table transaction. */
 #ifdef ADRENO830_HOST_TEST
-static void *lockAlloc() {return new std::mutex;}
-static void lockFree(void *lock) {delete static_cast<std::mutex *>(lock);}
+static void *lockAlloc() {return fixtureMutexAlloc();}
+static void lockFree(void *lock) {fixtureMutexFree(lock);}
 static void lockTake(void *lock)
 {
     std::mutex *mutex=static_cast<std::mutex *>(lock);
@@ -1031,8 +1031,8 @@ IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence
  * through their first word; the list, the chunk index and every table change live under the VM lock. A chunk is allocated only by
  * growTables, outside the VM lock (its own grow lock): no allocation and no wait for memory while every submission waits here. */
 #ifdef ADRENO830_HOST_TEST
-static void *growLockAlloc() {return new std::mutex;}
-static void growLockFree(void *lock) {delete static_cast<std::mutex *>(lock);}
+static void *growLockAlloc() {return fixtureMutexAlloc();}
+static void growLockFree(void *lock) {fixtureMutexFree(lock);}
 static void growLockTake(void *lock) {static_cast<std::mutex *>(lock)->lock();}
 static void growLockDrop(void *lock) {static_cast<std::mutex *>(lock)->unlock();}
 #else

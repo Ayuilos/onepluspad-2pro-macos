@@ -25,6 +25,8 @@ using task_t=void *;
 /* ScatterUnlessContiguous: what the tablet does, one physical page per span unless the caller asked for contiguous memory. */
 enum SegmentMode {Contiguous,Scattered,ZeroPhysical,UnalignedPhysical,ShortSegment,HighPhysical,Paired,ScatterUnlessContiguous};
 class IOBufferMemoryDescriptor;
+class IOMultiMemoryDescriptor;
+class IOMemoryDescriptor;
 struct MemoryFixture {
     unsigned created=0,prepared=0,completed=0,released=0,cache_calls=0,segment_calls=0;
     unsigned allocation_fail_count=0;
@@ -46,12 +48,20 @@ struct MemoryFixture {
     IOReturn cpu_status=kIOReturnSuccess;
     SegmentMode mode=Contiguous;
     std::vector<IOBufferMemoryDescriptor *> live;
+    std::vector<IOMultiMemoryDescriptor *> live_multi;
+    std::vector<IOMemoryDescriptor *> live_imports;
     std::vector<void *> metadata;
+    std::vector<std::mutex *> host_locks;
     std::vector<unsigned> cache_operations;
+    MemoryFixture()=default;
+    MemoryFixture(const MemoryFixture &)=delete;
+    MemoryFixture &operator=(const MemoryFixture &)=delete;
+    MemoryFixture(MemoryFixture &&)=default;
+    MemoryFixture &operator=(MemoryFixture &&)=default;
 };
-inline MemoryFixture fixture;
 /* UniXNU-piano (GPU-PAGED P1b): the doubles' shared lists under one lock (BOs are allocated and released on several threads). */
 inline std::recursive_mutex &fixtureLock() {static std::recursive_mutex m;return m;}
+inline MemoryFixture fixture;
 inline void *fixtureMetadata(size_t bytes) {
     std::lock_guard<std::recursive_mutex> guard(fixtureLock());
     if(fixture.metadata_fail)return nullptr;
@@ -60,7 +70,19 @@ inline void *fixtureMetadata(size_t bytes) {
 inline void fixtureMetadataFree(void *p) {
     std::lock_guard<std::recursive_mutex> guard(fixtureLock());
     auto at=std::find(fixture.metadata.begin(),fixture.metadata.end(),p);
-    if(at==fixture.metadata.end())std::abort();fixture.metadata.erase(at);std::free(p);
+    if(at==fixture.metadata.end())std::abort();
+    fixture.metadata.erase(at);std::free(p);
+}
+inline void *fixtureMutexAlloc() {
+    std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+    auto *m=new std::mutex;fixture.host_locks.push_back(m);return m;
+}
+inline void fixtureMutexFree(void *p) {
+    std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+    auto *m=static_cast<std::mutex *>(p);
+    auto at=std::find(fixture.host_locks.begin(),fixture.host_locks.end(),m);
+    if(at==fixture.host_locks.end())std::abort();
+    fixture.host_locks.erase(at);delete m;
 }
 #define IONewData(type,count) static_cast<type *>(fixtureMetadata(sizeof(type)*(count)))
 #define IODeleteData(ptr,type,count) do {fixtureMetadataFree(ptr);ptr=nullptr;}while(0)
@@ -114,8 +136,9 @@ public:
     void release() {
         std::lock_guard<std::recursive_mutex> guard(lock());
         if(--references)return;
-        ++fixture.released;auto at=std::find(fixture.live.begin(),fixture.live.end(),this);
-        if(at==fixture.live.end())std::abort();fixture.live.erase(at);std::free(raw);delete this;
+        auto at=std::find(fixture.live.begin(),fixture.live.end(),this);
+        if(at==fixture.live.end())std::abort();
+        fixture.live.erase(at);++fixture.released;std::free(raw);delete this;
     }
     void *getBytesNoCopy() {return vm_object || fixture.null_mapping?nullptr:static_cast<char *>(raw)+(fixture.unaligned_mapping?8:0);}
     size_t getLength() {return bytes+(fixture.wrong_length?4096:0);}
@@ -149,13 +172,16 @@ public:
         if(fixture.allocation_fail || !list || !count)return nullptr;
         auto *m=new IOMultiMemoryDescriptor;
         for(unsigned i=0;i<count;++i) {list[i]->retain();m->parts.push_back(list[i]);}
-        ++fixture.multi_created;++fixture.multi_live;return m;
+        ++fixture.multi_created;++fixture.multi_live;fixture.live_multi.push_back(m);return m;
     }
     void retain() {++references;}
     size_t getLength() const {size_t n=0;for(auto *d:parts)n+=d->bytes;return n;}
     void release() {
         std::lock_guard<std::recursive_mutex> guard(fixtureLock());
         if(--references)return;
+        auto at=std::find(fixture.live_multi.begin(),fixture.live_multi.end(),this);
+        if(at==fixture.live_multi.end())std::abort();
+        fixture.live_multi.erase(at);
         for(auto *d:parts)d->release();
         --fixture.multi_live;delete this;
     }
@@ -166,17 +192,48 @@ public:
     uint64_t address=0,bytes=0,physical_base=0;unsigned options=0;
     static IOMemoryDescriptor *withAddressRange(uint64_t address,uint64_t bytes,unsigned options,task_t task) {
         if(!task || task==kernel_task || !(options&kIOMemoryMapperNone))std::abort();
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
         if(fixture.allocation_fail)return nullptr;
         auto *d=new IOMemoryDescriptor;d->options=options;d->address=address;d->bytes=bytes;d->physical_base=fixture.next_physical;
-        fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;return d;
+        fixture.next_physical+=2*bytes+0x10000;++fixture.imported;++fixture.imports_live;fixture.live_imports.push_back(d);return d;
     }
     IOReturn prepare() {++fixture.prepared;if(fixture.write_protected_imports && (options&1))return 2;return fixture.prepare_fail?kIOReturnIOError:kIOReturnSuccess;}
     IOReturn complete() {++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
-    void release() {--fixture.imports_live;delete this;}
+    void release() {
+        std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+        auto at=std::find(fixture.live_imports.begin(),fixture.live_imports.end(),this);
+        if(at==fixture.live_imports.end())std::abort();
+        fixture.live_imports.erase(at);--fixture.imports_live;delete this;
+    }
     uint64_t getLength() {return bytes;}
     uint64_t getPhysicalSegment(size_t offset,size_t *length,unsigned options) {
         if((offset&4095) || offset>=bytes || options!=kIOMemoryMapperNone)std::abort();
         ++fixture.segment_calls;*length=4096;return physical_base+2*offset;
     }
 };
+/* Explicit opt-in host fixture teardown only, for subtests where the driver intentionally retains quarantined or
+ * never-torn-down objects (poisoned VMs/rings, programmed SMMU/GMU contexts). Never run implicitly at process exit,
+ * so unexpected leaks still fail LeakSanitizer. keep_buffer (if non-null) preserves a process-wide BO pool. */
+inline void fixtureDiscardRetained(IOBufferMemoryDescriptor *keep_buffer=nullptr,bool reset_state=true) {
+    std::lock_guard<std::recursive_mutex> guard(fixtureLock());
+    while(!fixture.live_multi.empty()) {
+        auto *m=fixture.live_multi.back();
+        while(m->references>1)m->release();
+        m->release();
+    }
+    for(size_t i=fixture.live.size();i-->0;) {
+        IOBufferMemoryDescriptor *d=fixture.live[i];
+        if(d==keep_buffer)continue;
+        while(d->references>1)d->release();
+        d->release();
+    }
+    while(!fixture.live_imports.empty())fixture.live_imports.back()->release();
+    while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
+    while(!fixture.host_locks.empty())fixtureMutexFree(fixture.host_locks.back());
+    if(reset_state) {
+        const bool kept=keep_buffer && !fixture.live.empty();
+        fixture=MemoryFixture{};
+        if(kept) {fixture.live.push_back(keep_buffer);fixture.created=1;fixture.prepared=1;}
+    }
+}
 #endif
