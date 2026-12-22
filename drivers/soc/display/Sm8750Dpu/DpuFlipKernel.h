@@ -30,7 +30,9 @@ IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
 
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();
-void flipInvalidateCleanEpochs();   // caller holds flipTransactionLock()
+bool flipPanelPaused();                      // caller holds flipTransactionLock()
+void flipInvalidateCleanEpochs();            // caller holds flipTransactionLock()
+void flipSetRefreshHz(uint32_t hz);          // updates active nominal rate for VBlank off-delay
 uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the interrupt handler
 
 // The panel worker calls these as a pair after the flip ladder has finished.

@@ -2042,6 +2042,8 @@ static void testRefreshContract()
           w[kStepFixed] == 0 && w[kStepAbs] == 0);
     // QuartzCore's heartbeat from displayMinRefreshInterval: value * 2^-32 seconds
     CHECK(std::fabs(double(w[kMinFixed]) / 4294967296.0 - 1.0 / 120) < 1e-9);
+    CHECK(periodFixed(144) == 0x01c71c71ull && periodNs(144) == 6944444ull);
+    CHECK(fixedAttributes(144, toAbs, w) && w[kMinFixed] == 0x01c71c71ull && w[kMinAbs] == toAbs(6944444ull));
     CHECK(fixedAttributes(60, toAbs, w) && w[kMinFixed] == 0x04444444ull);
     for (const unsigned hz : {90u, 144u}) {
         CHECK(fixedAttributes(hz, toAbs, w));
@@ -2050,6 +2052,101 @@ static void testRefreshContract()
         CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
     }
     CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+    // Built-in panel modes (parameterized from board.toml kModes) vs single-mode fallback.
+    {
+        const uint32_t modes[3] = {144, 120, 90};
+        const uint32_t single[1] = {120};
+        auto s = selectTiming(kColorID, kTimingID, 144, modes, 3);
+        CHECK(s.action == TimingAction::Unchanged && s.index == 0 && s.hz == 144);
+        s = selectTiming(kColorID, kTimingID + 1, 144, modes, 3);
+        CHECK(s.action == TimingAction::Change && s.index == 1 && s.hz == 120);
+        s = selectTiming(kColorID, kTimingID + 2, 144, modes, 3);
+        CHECK(s.action == TimingAction::Change && s.index == 2 && s.hz == 90);
+        s = selectTiming(kColorID, kTimingID, 120, modes, 3);
+        CHECK(s.action == TimingAction::Change && s.index == 0 && s.hz == 144);
+        s = selectTiming(kColorID, kTimingID + 3, 144, modes, 3);
+        CHECK(s.action == TimingAction::BadTiming);
+        s = selectTiming(kColorID + 1, kTimingID, 144, modes, 3);
+        CHECK(s.action == TimingAction::BadColor);
+        s = selectTiming(kColorID, kTimingID, 120, single, 1);
+        CHECK(s.action == TimingAction::Unchanged && s.hz == 120);
+        s = selectTiming(kColorID, kTimingID + 1, 120, single, 1);
+        CHECK(s.action == TimingAction::BadTiming);
+        s = selectTiming(kColorID, kTimingID, 120, nullptr, 0);
+        CHECK(s.action == TimingAction::BadTiming);
+        CHECK(modeDeadline(0, 5000, 166666) == 0);
+        CHECK(modeDeadline(9000, 5000, 166666) == 5000 + 166666);
+        CHECK(timingScore(120, 120) > timingScore(144, 120));
+        CHECK(timingScore(144, 120) > timingScore(90, 120));
+        CHECK(timingScore(144, 144) > timingScore(120, 144));
+        // Multi-mode score selection picks boot_hz (120 Hz, index 1) over 144/90 Hz; single-mode picks index 0.
+        unsigned bestIdx = 0;
+        for (unsigned i = 1; i < 3; ++i)
+            if (timingScore(modes[i], 120) > timingScore(modes[bestIdx], 120))
+                bestIdx = i;
+        CHECK(bestIdx == 1 && modes[bestIdx] == 120);
+        CHECK(timingScore(single[0], 120) == 2000u);
+
+        // IOMobileFramebufferGetDigitalOutMode (block 0x41) size and payload contract.
+        uint32_t blockSize = 0;
+        CHECK(digitalOutModeBlockSize(kDigitalOutModeBlock, &blockSize) == BlockStatus::Ok &&
+              blockSize == kDigitalOutModeBlockBytes);
+        CHECK(digitalOutModeBlockSize(kDigitalOutModeBlock, nullptr) == BlockStatus::BadArgument);
+        for (const uint32_t other : {0u, 0x40u, 0x42u, UINT32_MAX}) {
+            blockSize = 99u;
+            CHECK(digitalOutModeBlockSize(other, &blockSize) == BlockStatus::Unsupported && blockSize == 99u);
+        }
+        auto readLe32 = [](const uint8_t *p) -> uint32_t {
+            return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        };
+        for (unsigned i = 0; i < 3; ++i) {
+            uint8_t buf[kDigitalOutModeBlockBytes + 8];
+            std::memset(buf, 0xa5, sizeof buf);
+            CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, buf, kDigitalOutModeBlockBytes, modes[i],
+                                      modes, 3) == BlockStatus::Ok);
+            CHECK(readLe32(buf + 4) == kColorID && readLe32(buf + 8) == kTimingID + i);
+            for (uint32_t j = 0; j < kDigitalOutModeBlockBytes; ++j) {
+                if (j >= 4 && j < 12) continue;
+                CHECK(buf[j] == 0);
+            }
+            for (size_t j = kDigitalOutModeBlockBytes; j < sizeof buf; ++j)
+                CHECK(buf[j] == 0xa5);
+        }
+        uint8_t singleBuf[kDigitalOutModeBlockBytes];
+        std::memset(singleBuf, 0xa5, sizeof singleBuf);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, singleBuf, sizeof singleBuf, 120, single, 1) ==
+              BlockStatus::Ok);
+        CHECK(readLe32(singleBuf + 4) == kColorID && readLe32(singleBuf + 8) == kTimingID);
+        for (size_t j = 0; j < sizeof singleBuf; ++j) {
+            if (j >= 4 && j < 12) continue;
+            CHECK(singleBuf[j] == 0);
+        }
+        // Reject invalid arguments (including undersized or oversized outSize) without mutating output buffer,
+        // and reject unsupported blocks / unknown rates.
+        uint8_t untouched[kDigitalOutModeBlockBytes + 8];
+        std::memset(untouched, 0x5a, sizeof untouched);
+        const uint64_t dummyArg = 1;
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 1, nullptr, 0, untouched, kDigitalOutModeBlockBytes, 144,
+                                  modes, 3) == BlockStatus::BadArgument);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, &dummyArg, 1, untouched, kDigitalOutModeBlockBytes, 144,
+                                  modes, 3) == BlockStatus::BadArgument);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, nullptr, kDigitalOutModeBlockBytes, 144, modes,
+                                  3) == BlockStatus::BadArgument);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, untouched, kDigitalOutModeBlockBytes - 1, 144,
+                                  modes, 3) == BlockStatus::BadArgument);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, untouched, kDigitalOutModeBlockBytes + 1, 144,
+                                  modes, 3) == BlockStatus::BadArgument);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, untouched, UINT64_MAX, 144, modes, 3) ==
+              BlockStatus::BadArgument);
+        CHECK(digitalOutModeBlock(0x40u, 0, nullptr, 0, untouched, kDigitalOutModeBlockBytes, 144, modes, 3) ==
+              BlockStatus::Unsupported);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, untouched, kDigitalOutModeBlockBytes, 60, modes,
+                                  3) == BlockStatus::Unsupported);
+        CHECK(digitalOutModeBlock(kDigitalOutModeBlock, 0, nullptr, 0, untouched, kDigitalOutModeBlockBytes, 144,
+                                  nullptr, 0) == BlockStatus::Unsupported);
+        for (size_t j = 0; j < sizeof untouched; ++j)
+            CHECK(untouched[j] == 0x5a);
+    }
     // the VBL tick: P = 200000 ticks (120 Hz at 24 MHz)
     const uint64_t P = 200000;
     CHECK(nextDeadline(0, 1000, P) == 1000 + P);                       // none armed

@@ -145,10 +145,12 @@ constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, 
                    kIntfDispVStart = 0x01c, kIntfDispVEnd = 0x024, kIntfActVStart = 0x02c, kIntfActVEnd = 0x034,
                    kIntfDispHctl = 0x03c, kIntfActHctl = 0x040, kIntfBorder = 0x044, kIntfUnderflowColor = 0x048,
                    kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064,
-                   kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0,
-                   kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
-                   kIntfIntrStatus = 0x1c4;
-// INTF_CONFIG2 bit 0 wide bus, bit 4 data HCTL, bit 12 DSC data compression.
+                   kIntfPanelFormat = 0x090, kIntfMdpFrameCount = 0x0a4, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac,
+                   kIntfLineCount = 0x0b0, kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfUnderrunCount = 0x268,
+                   kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0, kIntfIntrStatus = 0x1c4,
+                   kIntfProgDrStart = 0x420;
+// INTF_CONFIG2 bit 0 wide bus, bit 4 data HCTL, bit 12 DSC data compression,
+// bit 24 peripheral flush (DPU >= 10.0), bit 28 programmable dynamic refresh (DPU >= 12.0, INTF_PROG_DR_START +0x420).
 
 // -------------------------------------------------------------------------------------------------------------- DSI 6G ctrl
 // Offsets from the controller's base (msm dsi.xml, which counts from base + 4: DSI_6G_REG_SHIFT). CTRL: bit 0 enable, 1 video
@@ -160,9 +162,8 @@ constexpr uint32_t kDsiHwVersion = 0x000, kDsiCtrl = 0x004, kDsiStatus0 = 0x008,
                    kDsiVsyncHpos = 0x034, kDsiVsyncVpos = 0x038, kDsiLaneStatus = 0x0a8, kDsiLaneCtrl = 0x0ac,
                    kDsiErrIntMask0 = 0x10c, kDsiIntrCtrl = 0x110, kDsiClkCtrl = 0x11c, kDsiClkStatus = 0x120,
                    kDsiVersion = 0x1f4, kDsiVidCompress = 0x2a0;
-// The video timing shadow of SM8750 (SunUEFI's working seamless-VFP patch, after the downstream timing double-buffer: DB_MODE = 1,
-// TOTAL, TIMING_FLUSH = 1, DB_MODE = 0 on both controllers): Linux-relative 0x1e4 (flush) / 0x1e8 (DB mode), i.e. base + 0x1e8 /
-// base + 0x1ec. The survey reads base + 0x1e4..0x1ec as raw words so a boot settles the exact place.
+// SM8750 DSI 6G video timing shadow registers (Qualcomm dsi_ctrl_hw_cmn.c:406-529, matching DpuSlices.h kDsiShadow and
+// DpuCold.h): base + 0x1e4 = DSI_TIMING_FLUSH, base + 0x1e8 = DSI_TIMING_DB_MODE, base + 0x1ec = DSI_TPG_DMA_FIFO_RESET.
 constexpr uint32_t kDsiTimingWords[3] = {0x1e4, 0x1e8, 0x1ec};
 
 // ------------------------------------------------------------------------------------------------------- the panel's modes

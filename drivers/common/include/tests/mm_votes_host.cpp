@@ -402,12 +402,28 @@ static void testCmdDb()
   CHECK(sm8750_mm_arc_level(&mmcx, 0x181, &h) == -3);
 }
 
+static void testBcmHelpers()
+{
+  CHECK(sm8750_mm_bcm_div(100, 0) == 0);
+  CHECK(sm8750_mm_bcm_div(0, 4800000u) == 0);
+  CHECK(sm8750_mm_bcm_div(1, 4800000u) == 1);
+  CHECK(sm8750_mm_bcm_div(4799999u, 4800000u) == 1);
+  CHECK(sm8750_mm_bcm_div(9600000u, 4800000u) == 2);
+  CHECK(sm8750_mm_bcm_cmd(0, 0) == SM8750_MM_BCM_OFF);
+  const uint32_t w = sm8750_mm_bcm_cmd(1237, 1237);
+  CHECK(w == (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | (1237u << SM8750_MM_BCM_VOTE_X_SHIFT) | 1237u));
+  CHECK(sm8750_mm_bcm_x(w) == 1237u && sm8750_mm_bcm_y(w) == 1237u);
+  const uint32_t sat = sm8750_mm_bcm_cmd(0x10000u, 0x20000u);
+  CHECK(sm8750_mm_bcm_x(sat) == SM8750_MM_BCM_VOTE_MASK && sm8750_mm_bcm_y(sat) == SM8750_MM_BCM_VOTE_MASK);
+}
+
 int main()
 {
   // Saturation must hold even when the unsaturated sum would overflow uint32_t.
   const std::vector<uint32_t> needs(262161, 0x3fffu << 14 | 7u);
   CHECK(sm8750_mm_bcm_vote(needs.data(), unsigned(needs.size())) ==
         (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 0x3fffu << 14 | 7u));
+  testBcmHelpers();
   testOneUser();
   testTwoUsers();
   testFailures();

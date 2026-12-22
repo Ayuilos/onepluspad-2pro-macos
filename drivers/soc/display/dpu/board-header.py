@@ -79,6 +79,8 @@ def generate(board):
         'constexpr uint8_t kPanelOn[] = {',
         *('  ' + ', '.join(f'{b:#04x}' for b in [len(c), *c]) + ',' for c in on),
         '};',
+        f'constexpr uint64_t kPanelBitClockHz = {panel["bit_clock_hz"]}ULL;',
+        f'constexpr uint32_t kPanelBootHz = {panel["boot_hz"]}u;',
         'struct Mode { unsigned hz, hfp, hsync, hbp, vfp, vsync, vbp; };',
         'constexpr Mode kModes[] = {',
     ]

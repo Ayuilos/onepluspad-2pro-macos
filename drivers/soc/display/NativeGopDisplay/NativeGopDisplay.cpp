@@ -28,6 +28,7 @@
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
@@ -244,6 +245,10 @@ static constexpr size_t kElementScore = 24;
 #endif
 
 template <typename T> static T &at(void *base, size_t offset) {return *reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);}
+template <typename T> static const T &at(const void *base, size_t offset)
+{
+    return *reinterpret_cast<const T *>(static_cast<const uint8_t *>(base) + offset);
+}
 
 // Swap info notifications held (27.0.1: the u16 at kSwapInfoHeld; 27.3: never, see above).
 static inline bool swapInfoHeld(void *display)
@@ -340,6 +345,9 @@ public:
     IOReturn surface_layer_unmap(IOMFB::AP::DisplayedData *, unsigned int) override;
     IOReturn set_display_device(unsigned int) override;
     IOReturn set_digital_out_mode(unsigned int, unsigned int) override;
+    IOReturn get_block(task *, unsigned int, unsigned int, unsigned long long const *, unsigned int, unsigned char *,
+                       unsigned long) const override;
+    IOReturn get_block_size(task *, unsigned int, unsigned int *) override;
     IOReturn get_dot_pitch(unsigned int *) override;
     IOReturn get_gamma_table(IOMFBGammaTable *) override;
     IOReturn set_gamma_table(IOMFBGammaTable *) override;
@@ -370,7 +378,6 @@ private:
     // The panel's physical size (ADT panel-width-mm / panel-height-mm, boot-arg native-gop-display-mm=WIDTHxHEIGHT; default piano's
     // 239x163 mm, about 340 dpi at 3200x2136). macOS offers its HiDPI ("looks like" half the pixels) modes by the density these give.
     uint32_t fWidthMM, fHeightMM;
-    static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
 
     bool readFramebuffer();
     bool clean_queue_gated();
@@ -655,6 +662,27 @@ private:
     void findGpu();
     IOReturn waitGpu(const Job &job, uint32_t *fence);
     const OSSymbol *fDpuVsyncSymbol = nullptr;
+    const OSSymbol *fDpuModeSymbol = nullptr;
+    IOCommandGate *fModeGate = nullptr;
+    bool fModeSwitching = false;
+    bool fModeClosing = false;
+    bool fMultiMode = false;
+    static constexpr unsigned kPanelModeCount = sizeof(sm8750dpu::kModes) / sizeof(sm8750dpu::kModes[0]);
+    uint32_t fPanelRates[kPanelModeCount] = {};
+    struct ModeBeginArgs {
+        uint32_t colorID, timingID;
+        goprefresh::TimingSelection sel{};
+        IOService *dpu = nullptr;
+        bool proceed = false;
+        bool needNightShift = false;
+    };
+    struct ModeFinishArgs {
+        uint32_t activeHz = 0;
+    };
+    static IOReturn beginModeAction(OSObject *owner, void *arg0, void *, void *, void *);
+    static IOReturn finishModeAction(OSObject *owner, void *arg0, void *, void *, void *);
+    IOReturn beginModeGated(ModeBeginArgs *args);
+    IOReturn finishModeGated(const ModeFinishArgs *args);
     IOInterruptEventSource *fVsyncEvent = nullptr;
     bool fDpuVsyncRegistered = false;
     bool fHwVsyncLive = false;
@@ -807,8 +835,8 @@ bool NativeGopDisplay::start(IOService *provider)
     IORegistryEntry *node = adtNode(provider);
     GOPLOG("start on %s (ADT %s)\n", provider->getName(), node ? node->getName() : "?");
     uint64_t number = 0;
-    // Linux lists the panel's modes preferred first (panel-novatek-nt36536.c novatek_get_modes); the boot chain scans that one out.
-    fRefreshHz = sm8750dpu::kModes[0].hz;
+    // Start at the boot chain's actual scanout rate (board.toml boot_hz); runtime switches enter set_digital_out_mode().
+    __atomic_store_n(&fRefreshHz, sm8750dpu::kPanelBootHz, __ATOMIC_RELEASE);
     uint32_t builtin = 0;
     PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
     fBuiltin = builtin == 1;
@@ -855,6 +883,7 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-thumbs", &fThumbLimit, sizeof(fThumbLimit));
     fGpuFrameSymbol = OSSymbol::withCStringNoCopy(kGpuFrameFunction);
     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuVsyncFunction);
+    fDpuModeSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuModeFunction);
     PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
     fCopyThreads = 6;
     PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
@@ -1027,6 +1056,9 @@ bool NativeGopDisplay::start(IOService *provider)
     fShotEpoch = 0;
     fCopyLock = IOLockAlloc();
     fSwapWaitLock = IOLockAlloc();
+    fModeSwitching = false;
+    fModeClosing = false;
+    fMultiMode = false;
     fSwapTimeline.reset();
     fSwapWaitStopping = false;
     fSwapWaitActive = 0;
@@ -1058,8 +1090,8 @@ bool NativeGopDisplay::start(IOService *provider)
     if (fShotEnabled)
         registerShot();
     GOPLOG("started, display %ux%u at %u Hz, %ux%u mm, %s copies, thumbnail %s%u s (at most %u, 0: no limit)\n",
-          display_width(), display_height(), fRefreshHz, fWidthMM, fHeightMM, fRefreshPolicy ? "with refresh" : "no refresh",
-          fThumbPeriod ? "every " : "off: ", fThumbPeriod, fThumbLimit);
+          display_width(), display_height(), __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE), fWidthMM, fHeightMM,
+          fRefreshPolicy ? "with refresh" : "no refresh", fThumbPeriod ? "every " : "off: ", fThumbPeriod, fThumbLimit);
     return true;
 }
 
@@ -1113,6 +1145,7 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fDpu);
     OSSafeReleaseNULL(fDpuFlipSymbol);
     OSSafeReleaseNULL(fDpuVsyncSymbol);
+    OSSafeReleaseNULL(fDpuModeSymbol);
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
@@ -1123,10 +1156,22 @@ bool NativeGopDisplay::start_hardware()
 {
     if (!createDisplayAttributes())
         return false;
-    GOPLOG("display attributes published (one %lux%lu@%u timing, 8-bit SDR, panel primaries)\n", fVideo.v_width, fVideo.v_height, fRefreshHz);
+    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+    GOPLOG("display attributes published (%u %lux%lu timing(s), initial %u Hz, 8-bit SDR, panel primaries)\n",
+           fMultiMode ? kPanelModeCount : 1u, fVideo.v_width, fVideo.v_height, hz);
     fVBL = IOTimerEventSource::timerEventSource(this, vblFired);
     if (!fVBL || getWorkLoop()->addEventSource(fVBL) != kIOReturnSuccess) {   // the work loop of the family's command gate
         GOPLOG("Failed to create VBL timer\n");
+        OSSafeReleaseNULL(fVBL);
+        return false;
+    }
+    fModeClosing = false;
+    fModeSwitching = false;
+    fModeGate = IOCommandGate::commandGate(this);
+    if (!fModeGate || getWorkLoop()->addEventSource(fModeGate) != kIOReturnSuccess) {
+        GOPLOG("Failed to create mode command gate\n");
+        OSSafeReleaseNULL(fModeGate);
+        getWorkLoop()->removeEventSource(fVBL);
         OSSafeReleaseNULL(fVBL);
         return false;
     }
@@ -1150,7 +1195,7 @@ bool NativeGopDisplay::start_hardware()
         fSwapWaitStopping = false;
         IOLockUnlock(waitLock);
     }
-    at<uint8_t>(this, kHardwareStarted) = 1;
+    __atomic_store_n(&at<uint8_t>(this, kHardwareStarted), uint8_t(1), __ATOMIC_RELEASE);
     PMinit();
     getPlatform()->PMRegisterDevice(getProvider(), this);   // the provider is no power-managed AppleARMIODevice here
     registerPowerDriver(this, gPowerStates, 2);
@@ -1159,16 +1204,30 @@ bool NativeGopDisplay::start_hardware()
 #if NATIVE_GOP_IOMFB_ABI == 2
     setProperty("SupportRelbufInfoCb", 1ULL, 32);
     hotPlug_notify(1);
-    GOPLOG("hardware started (VBL %u Hz, SupportRelbufInfoCb=1, power states registered, hot plug 1)\n", fRefreshHz);
+    GOPLOG("hardware started (VBL %u Hz, SupportRelbufInfoCb=1, power states registered, hot plug 1)\n", hz);
 #else
     hotPlug_notify(1);
-    GOPLOG("hardware started (VBL timer %u Hz, power states registered, hot plug 1)\n", fRefreshHz);
+    GOPLOG("hardware started (VBL timer %u Hz, power states registered, hot plug 1)\n", hz);
 #endif
     return true;
 }
 
 IOReturn NativeGopDisplay::stop_hardware_gated()
 {
+    fModeClosing = true;
+    if (fModeGate) {
+        fModeGate->commandWakeup(&fModeSwitching, false);
+        while (fModeSwitching && fModeGate) {
+            IOCommandGate *const gate = fModeGate;
+            gate->retain();
+            gate->commandSleep(&fModeSwitching, THREAD_UNINT);
+            gate->release();
+        }
+        if (fModeGate) {
+            getWorkLoop()->removeEventSource(fModeGate);
+            OSSafeReleaseNULL(fModeGate);
+        }
+    }
     if (fVBL) {
         fVBL->cancelTimeout();
         getWorkLoop()->removeEventSource(fVBL);
@@ -1438,11 +1497,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fVBLDue = 0;
         return kIOReturnSuccess;
     }
+    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
     if (timedHeld) {
         const uint64_t effPeriod = effectivePeriodAbs();
         uint64_t periodNs = 0;
         absolutetime_to_nanoseconds(effPeriod, &periodNs);
-        uint64_t waitUs = periodNs ? periodNs / 2000ull : (500000ull / (fRefreshHz ? fRefreshHz : 60u));
+        uint64_t waitUs = periodNs ? periodNs / 2000ull : (500000ull / (hz ? hz : 60u));
         if (waitUs < 500ull)
             waitUs = 500ull;
         if (waitUs > 16000ull)
@@ -1451,7 +1511,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
     }
     uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
+    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &period);
     fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
     return fVBL->wakeAtTime(fVBLDue);
 }
@@ -1472,8 +1532,9 @@ uint64_t NativeGopDisplay::effectivePeriodAbs() const
     const uint64_t calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE);
     if (calibrated)
         return calibrated;
+    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
     uint64_t nominal = 0;
-    nanoseconds_to_absolutetime(1000000000ULL / (fRefreshHz ? fRefreshHz : 60u), &nominal);
+    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &nominal);
     return nominal;
 }
 
@@ -1618,8 +1679,9 @@ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, in
     auto *display = static_cast<NativeGopDisplay *>(owner);
     const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
     const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
+    const uint32_t hz = __atomic_load_n(&display->fRefreshHz, __ATOMIC_ACQUIRE);
     uint64_t nominalAbs = 0;
-    nanoseconds_to_absolutetime(1000000000ULL / (display->fRefreshHz ? display->fRefreshHz : 60u), &nominalAbs);
+    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &nominalAbs);
     if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
         __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
     display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
@@ -3604,7 +3666,7 @@ static OSDictionary *point(uint32_t x, uint32_t y)
 }
 
 // IOAVTiming describes the full uncompressed raster.
-static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_t width, uint32_t height, unsigned hz,
+static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_t score, uint32_t width, uint32_t height, unsigned hz,
                          const sm8750dpu::Mode *mode)
 {
     const uint32_t hsync = mode ? mode->hsync : 32, hbp = mode ? mode->hbp : 80, hfp = mode ? mode->hfp : 48;
@@ -3628,7 +3690,7 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
     if (!timing)
         return false;
     at<uint64_t>(timing, kElementID) = id;
-    at<uint32_t>(timing, kElementScore) = id;
+    at<uint32_t>(timing, kElementScore) = score;
     ioavTimingSetColorElements(timing, colors);
     const bool ok = timings->setObject(timing);
     timing->release();
@@ -3638,32 +3700,62 @@ static bool appendTiming(OSArray *timings, OSArray *colors, uint32_t id, uint32_
 // IOAV Default RGB (16) uses the panel primaries. ColorSync builds the display profile from DisplayAttributes.
 bool NativeGopDisplay::createDisplayAttributes()
 {
-    // IOMFBDisplayRefresh first: WindowServer reads it once (AppleDisplay::update_display_limits), before any timing.
+    for (unsigned i = 0; i < kPanelModeCount; ++i)
+        fPanelRates[i] = sm8750dpu::kModes[i].hz;
+    // Do not block start() waiting for Sm8750Dpu: ABL leaves the panel scanning at kPanelBootHz (120 Hz), so start with
+    // verified boot state and publish all hardware-supported kModes for runtime set_digital_out_mode() switching.
+    fMultiMode = fBuiltin && fFlipMode && fDpuModeSymbol != nullptr && kPanelModeCount >= 2;
+    const uint32_t initialHz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+    uint32_t initialTimingID = goprefresh::kTimingID;
+    if (fMultiMode) {
+        for (unsigned i = 0; i < kPanelModeCount; ++i) {
+            if (fPanelRates[i] == initialHz) {
+                initialTimingID = goprefresh::kTimingID + i;
+                break;
+            }
+        }
+    }
+    // IOMFBDisplayRefresh first: in 26C62 QuartzCore, AppleDisplay::update_display_limits reads it once (+0x7a08) solely as the
+    // pre-mode fallback in AppleInternalDisplay::heartbeat_rate() (current_mode == -1); once a TimingElements mode is active,
+    // heartbeat_rate() and IOMFBDisplay::{hardware_,}refresh_rate() derive 65536.0 / mode_refresh_16_16 from the active mode
+    // (minimum_frame_duration returns 1 tick, and update_digital_modes does not clamp modes against +0x7a08).
     uint64_t words[goprefresh::kWords] = {};
     get_timing_attributes_gated(reinterpret_cast<IOMFB::RefreshTimingAttributes *>(words), false);
     if (!iomfbSetDisplayRefreshProperties(this)) {
-        GOPLOG("IOMFBDisplayRefresh (%u Hz) not published\n", fRefreshHz);
+        GOPLOG("IOMFBDisplayRefresh (%u Hz) not published\n", initialHz);
         return false;
     }
     uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
+    const unsigned timingCount = fMultiMode ? kPanelModeCount : 1u;
     bool done = false;
     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
     OSDictionary *chromaticity = OSDictionary::withCapacity(3);
     OSDictionary *whitePoint = point(sm8750dpu::kPanelWhiteX, sm8750dpu::kPanelWhiteY);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(1), *timingColors = OSArray::withCapacity(1);
+    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(timingCount), *timingColors = OSArray::withCapacity(1);
     OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
     do {
         if (!attributes || !product || !chromaticity || !whitePoint || !transport || !sourceLimits || !scalingLimits || !numLayers || !colors ||
             !timings || !timingColors || !color)
             break;
-        at<uint64_t>(color, kElementID) = kColorID;
-        at<uint32_t>(color, kElementScore) = kColorID;
+        at<uint64_t>(color, kElementID) = goprefresh::kColorID;
+        at<uint32_t>(color, kElementScore) = goprefresh::kColorID;
         if (!colors->setObject(color) || !timingColors->setObject(color))
             break;
-        const sm8750dpu::Mode *mode = &sm8750dpu::kModes[0];
-        if (!appendTiming(timings, timingColors, kTimingID, width, height, fRefreshHz, mode))
+        bool timingsOk = true;
+        for (unsigned i = 0; i < timingCount && timingsOk; ++i) {
+            const uint32_t hz = fMultiMode ? fPanelRates[i] : initialHz;
+            const sm8750dpu::Mode *mode = &sm8750dpu::kModes[0];
+            for (const sm8750dpu::Mode &m : sm8750dpu::kModes)
+                if (m.hz == hz) {
+                    mode = &m;
+                    break;
+                }
+            timingsOk = appendTiming(timings, timingColors, goprefresh::kTimingID + i,
+                                     goprefresh::timingScore(hz, initialHz), width, height, hz, mode);
+        }
+        if (!timingsOk)
             break;
         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
         // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
@@ -3760,8 +3852,17 @@ bool NativeGopDisplay::createDisplayAttributes()
     OSSafeReleaseNULL(timings);
     OSSafeReleaseNULL(timingColors);
     OSSafeReleaseNULL(color);
-    if (!done || set_digital_out_mode(kColorID, kTimingID) != kIOReturnSuccess) {
-        GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
+    if (done) {
+        at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
+        at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
+        setProperty("DisplayWidth", fVideo.v_width, 32);
+        setProperty("DisplayHeight", fVideo.v_height, 32);
+        done = setProperty("DPTimingModeId", initialTimingID, 32);
+        if (done && fDpuNightShift)
+            nightShiftCall("Sm8750DpuNightShiftModeSet");
+    }
+    if (!done) {
+        GOPLOG("createDisplayAttributes failed (an element or a property)\n");
         return false;
     }
     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; yuv=0\n",
@@ -3775,32 +3876,189 @@ bool NativeGopDisplay::createDisplayAttributes()
 // fills fRefreshHz's period as both minimum and maximum (the rate is fixed) and returns 1, which its callers test as true.
 IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *attributes, bool fixed) const
 {
+    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
-    if (!words || !goprefresh::fixedAttributes(fRefreshHz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
+    if (!words || !goprefresh::fixedAttributes(hz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
                                                words))
         return 0;
     if (++fTimingAttributeCalls <= 3)
-        GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, fRefreshHz,
+        GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, hz,
                static_cast<unsigned long long>(words[goprefresh::kMinFixed]));
     return 1;
 }
 
-// The mode of a color and a timing element (the IDs published above); AppleParavirtDisplay's block takes the timing's active size.
+IOReturn NativeGopDisplay::beginModeAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+    return static_cast<NativeGopDisplay *>(owner)->beginModeGated(static_cast<ModeBeginArgs *>(arg0));
+}
+
+IOReturn NativeGopDisplay::finishModeAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+    return static_cast<NativeGopDisplay *>(owner)->finishModeGated(static_cast<const ModeFinishArgs *>(arg0));
+}
+
+IOReturn NativeGopDisplay::beginModeGated(ModeBeginArgs *args)
+{
+    while (fModeSwitching && !fModeClosing && fModeGate) {
+        IOCommandGate *const gate = fModeGate;
+        gate->retain();
+        gate->commandSleep(&fModeSwitching, THREAD_UNINT);
+        gate->release();
+    }
+    if (fModeClosing || !fModeGate || !(__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u))
+        return kIOReturnOffline;
+    const uint32_t curHz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+    const uint32_t *rates = fMultiMode ? fPanelRates : &curHz;
+    const unsigned count = fMultiMode ? kPanelModeCount : 1u;
+    args->sel = goprefresh::selectTiming(args->colorID, args->timingID, curHz, rates, count);
+    if (args->sel.action == goprefresh::TimingAction::BadColor || args->sel.action == goprefresh::TimingAction::BadTiming)
+        return kIOReturnBadArgument;
+    if (args->sel.action == goprefresh::TimingAction::Unchanged) {
+        at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
+        at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
+        setProperty("DisplayWidth", fVideo.v_width, 32);
+        setProperty("DisplayHeight", fVideo.v_height, 32);
+        if (!setProperty("DPTimingModeId", args->timingID, 32))
+            return kIOReturnNoResources;
+        args->needNightShift = fDpuNightShift;
+        return kIOReturnSuccess;
+    }
+    IOService *dpu = dpuService(true);
+    if (dpu)
+        dpu->retain();
+    args->dpu = dpu;
+    fModeSwitching = true;
+    args->proceed = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeGopDisplay::finishModeGated(const ModeFinishArgs *args)
+{
+    IOReturn ret = kIOReturnSuccess;
+    const uint32_t prevHz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+    if (args->activeHz && !fModeClosing) {
+        uint32_t matchedTimingID = 0;
+        if (fMultiMode) {
+            for (unsigned i = 0; i < kPanelModeCount; ++i) {
+                if (fPanelRates[i] == args->activeHz) {
+                    matchedTimingID = goprefresh::kTimingID + i;
+                    break;
+                }
+            }
+        }
+        if (matchedTimingID && args->activeHz != prevHz) {
+            __atomic_store_n(&fRefreshHz, args->activeHz, __ATOMIC_RELEASE);
+            at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
+            at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
+            setProperty("DisplayWidth", fVideo.v_width, 32);
+            setProperty("DisplayHeight", fVideo.v_height, 32);
+            if (!setProperty("DPTimingModeId", matchedTimingID, 32))
+                ret = kIOReturnNoResources;
+            iomfbSetDisplayRefreshProperties(this);
+            fPeriodTracker.reset();
+            __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+            fLastVsyncNotifyAbs = 0;
+            if (fVBL && fVBLDue) {
+                fVBL->cancelTimeout();
+                uint64_t period = 0;
+                nanoseconds_to_absolutetime(goprefresh::periodNs(args->activeHz), &period);
+                fVBLDue = goprefresh::modeDeadline(fVBLDue, mach_absolute_time(), period);
+                if (fVBLDue)
+                    fVBL->wakeAtTime(fVBLDue);
+            }
+        }
+    } else if (fModeClosing) {
+        ret = kIOReturnOffline;
+    }
+    fModeSwitching = false;
+    if (fModeGate)
+        fModeGate->commandWakeup(&fModeSwitching, false);
+    return ret;
+}
+
+// The mode of a color and a timing element (the IDs published above). In macOS 27.3 IOMobileGraphicsFamily,
+// IOMobileFramebufferUserClient::{s_,}set_digital_out_mode invoke slot 291 ungated; enter getWorkLoop() via wl->runAction
+// (never dereferencing fModeGate outside the gate), run Sm8750DpuMode outside the gate, and commit metadata + VBL retiming
+// back inside getWorkLoop().
 IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned int timingID)
 {
-    if (colorID != kColorID)
+    IOWorkLoop *const wl = getWorkLoop();
+    if (!wl)
+        return kIOReturnOffline;
+    if (wl->inGate())
+        return kIOReturnExclusiveAccess;
+
+    ModeBeginArgs begin{colorID, timingID};
+    const IOReturn ret = wl->runAction(beginModeAction, this, &begin);
+    if (ret != kIOReturnSuccess)
+        return ret;
+    if (!begin.proceed) {
+        if (begin.needNightShift)
+            nightShiftCall("Sm8750DpuNightShiftModeSet");
+        return kIOReturnSuccess;
+    }
+
+    Sm8750DpuModeRequest req{};
+    req.size = sizeof(req);
+    req.version = kSm8750DpuModeVersion;
+    req.hz = begin.sel.hz;
+    IOReturn dpuRet = kIOReturnNotReady;
+    if (begin.dpu && fDpuModeSymbol)
+        dpuRet = begin.dpu->callPlatformFunction(fDpuModeSymbol, false, &req, nullptr, nullptr, nullptr);
+    if (begin.dpu)
+        begin.dpu->release();
+
+    const bool ok = dpuRet == kIOReturnSuccess && req.activeHz == begin.sel.hz;
+    ModeFinishArgs fin{req.activeHz};
+    const IOReturn finishRet = wl->runAction(finishModeAction, this, &fin);
+    if (!ok) {
+        GOPLOG("mode switch to %u Hz (timing %u) refused (%#x, active %u Hz, measured %llu mHz)\n",
+               begin.sel.hz, timingID, dpuRet, req.activeHz, static_cast<unsigned long long>(req.measuredMhz));
+        return dpuRet != kIOReturnSuccess ? dpuRet : kIOReturnIOError;
+    }
+    if (finishRet == kIOReturnSuccess)
+        GOPLOG("refresh switched to %u Hz (timing %u, measured %llu mHz)\n",
+               begin.sel.hz, timingID, static_cast<unsigned long long>(req.measuredMhz));
+    return finishRet;
+}
+
+IOReturn NativeGopDisplay::get_block_size(task *, unsigned int blockId, unsigned int *outSize)
+{
+    if (blockId != goprefresh::kDigitalOutModeBlock)
+        return kIOReturnUnsupported;
+    if (!(__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u))
+        return kIOReturnNotReady;
+    switch (goprefresh::digitalOutModeBlockSize(blockId, outSize)) {
+    case goprefresh::BlockStatus::Ok:
+        return kIOReturnSuccess;
+    case goprefresh::BlockStatus::BadArgument:
         return kIOReturnBadArgument;
-    if (timingID != kTimingID)
+    case goprefresh::BlockStatus::Unsupported:
+        break;
+    }
+    return kIOReturnUnsupported;
+}
+
+IOReturn NativeGopDisplay::get_block(task *, unsigned int blockId, unsigned int offset,
+                                     unsigned long long const *extraArgs, unsigned int extraArgsCount,
+                                     unsigned char *outBuf, unsigned long outSize) const
+{
+    if (blockId != goprefresh::kDigitalOutModeBlock)
+        return kIOReturnUnsupported;
+    if (!(__atomic_load_n(&at<uint8_t>(this, kHardwareStarted), __ATOMIC_ACQUIRE) & 1u))
+        return kIOReturnNotReady;
+    const uint32_t curHz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+    const uint32_t *rates = fMultiMode ? fPanelRates : &curHz;
+    const unsigned count = fMultiMode ? kPanelModeCount : 1u;
+    switch (goprefresh::digitalOutModeBlock(blockId, offset, extraArgs, extraArgsCount, outBuf, outSize, curHz, rates, count)) {
+    case goprefresh::BlockStatus::Ok:
+        return kIOReturnSuccess;
+    case goprefresh::BlockStatus::BadArgument:
         return kIOReturnBadArgument;
-    at<uint32_t>(this, kDisplayWidth) = static_cast<uint32_t>(fVideo.v_width);
-    at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
-    setProperty("DisplayWidth", fVideo.v_width, 32);
-    setProperty("DisplayHeight", fVideo.v_height, 32);
-    if (!setProperty("DPTimingModeId", timingID, 32))
-        return kIOReturnNoResources;
-    if (fDpuNightShift)
-        nightShiftCall("Sm8750DpuNightShiftModeSet");
-    return kIOReturnSuccess;
+    case goprefresh::BlockStatus::Unsupported:
+        break;
+    }
+    return kIOReturnUnsupported;
 }
 
 // AppleParavirtDisplay: dots per inch from the physical width (IOMobileFramebufferLegacy's reads "dot-pitch" of the AppleARMIODevice,

@@ -465,6 +465,7 @@ const OSSymbol *volatile gSymbol;
 const OSSymbol *volatile gVsyncSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
+volatile uint32_t gActiveRefreshHz = kPanelBootHz;
 sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
 
@@ -584,6 +585,16 @@ void flipInvalidateCleanEpochs()
   gFlipper.invalidateCleanEpochs();
 }
 
+bool flipPanelPaused()
+{
+  return __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
+}
+
+void flipSetRefreshHz(uint32_t hz)
+{
+  if (hz) __atomic_store_n(&gActiveRefreshHz, hz, __ATOMIC_RELEASE);
+}
+
 uint32_t flipPendingUnderruns(bool clear)
 {
   const uint32_t bits = clear ? __atomic_fetch_and(&gHw.sticky, ~flip::kUnderrunBits, __ATOMIC_ACQ_REL)
@@ -689,7 +700,8 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
         }
         break;
       case kSm8750DpuVsyncActivity: {
-        const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffDelayMs * kModes[0].hz / 1000;   // the panel runs its first mode
+        const uint32_t hz = __atomic_load_n(&gActiveRefreshHz, __ATOMIC_ACQUIRE);
+        const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffDelayMs * (hz ? hz : kPanelBootHz) / 1000;
         gFlipper.vblankKeepFrames = frames;
         if (live && gFlipper.vblank.activity(frames)) {
           wr32(gHw.mdss + uintptr_t(kMdp + flip::kTopIntrClear - kMdss), flip::kVsyncIntf1);

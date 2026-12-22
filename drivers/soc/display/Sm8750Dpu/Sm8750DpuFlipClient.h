@@ -24,6 +24,20 @@
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
 #define kSm8750DpuFlipVersion 7u
 
+// Synchronous lit-panel refresh-rate switch (DpuModeSwitch.h). Runs on Sm8750Dpu's slices worker under the flip
+// transaction lock. Call from a thread outside NativeGopDisplay's work-loop gate.
+#define kSm8750DpuModeFunction "Sm8750DpuMode"
+#define kSm8750DpuModeVersion 1u
+
+struct Sm8750DpuModeRequest {
+  uint32_t size;          // sizeof(Sm8750DpuModeRequest)
+  uint32_t version;       // kSm8750DpuModeVersion
+  uint32_t hz;            // requested nominal refresh rate (e.g. 144 or 120)
+  // out
+  uint32_t activeHz;      // verified active nominal rate after the call (0 if unverified)
+  uint64_t measuredMhz;   // INTF1 measured rate in milli-Hz
+};
+
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
 #define kSm8750DpuVsyncFunction "Sm8750DpuVsync"

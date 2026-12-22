@@ -67,9 +67,41 @@ static void rates120()
   CHECK(p.outdivReg == 0 && p.bitDiv == 1 && p.pixDivBit == 6 && p.pixDivByTwo == 3);
 }
 
+static void mode144()
+{
+  CHECK(kModes[0].hz == 144);
+  const Mode *m = modeAt(144);
+  CHECK(m != nullptr);
+  if (!m) return;
+  Image im{};
+  CHECK(image(*m, &im));
+  CHECK(im.timing.htotal == 636 && im.timing.active == 566 && im.timing.vtotal == 2480 && im.timing.dataWidth == 283);
+  CHECK(im.dsi.total == (2479u << 16 | 635u));
+  CHECK(im.intf.vsyncPeriod == 636u * 2480u);
+  CHECK(im.dsi.compression == (1696u << 16 | 0x0bu << 8 | 1u << 4 | 1u));
+}
+
+static void rates144()
+{
+  const Mode *m144 = modeAt(144), *m120 = modeAt(120), *m90 = modeAt(90);
+  CHECK(m144 && m120 && m90);
+  if (!m144 || !m120 || !m90) return;
+  const Rates r144 = rates(*m144), r120 = rates(*m120), r90 = rates(*m90);
+  auto withinBps = [](uint64_t a, uint64_t b, uint64_t bps) {
+    const uint64_t diff = a > b ? a - b : b - a;
+    return diff * 10000 <= b * bps;
+  };
+  // Stock OPD2413 DTBO shares one kPanelBitClockHz across 144/120 Hz (within 0.02%) and 90 Hz (within 0.2%).
+  CHECK(withinBps(r144.bitHz, kPanelBitClockHz, 2) && withinBps(r120.bitHz, kPanelBitClockHz, 2) &&
+        withinBps(r90.bitHz, kPanelBitClockHz, 20));
+  Pll p{};
+  CHECK(pll(r144.bitHz, r144.pclkHz, &p));
+  CHECK(p.vcoHz == r144.bitHz && p.decimal == 35);
+}
+
 static void allModes()
 {
-  // The driver scans out and publishes kModes[0] (Linux's preferred mode): it is the panel's highest rate.
+  // kModes[0] is the panel's highest refresh rate.
   for (const Mode &m : kModes) CHECK(m.hz <= kModes[0].hz);
   for (const Mode &m : kModes) {
     Image im{};
@@ -99,6 +131,8 @@ int main()
 {
   boot120();
   rates120();
+  mode144();
+  rates144();
   allModes();
   pllLimits();
   std::printf("cold-link: %u checks, %u failures\n", gChecks, gFailures);

@@ -5,7 +5,9 @@
 //   - IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 vtable slot 423): the family's own one returns 1/60 s whatever the
 //     mode (min interval 0x04444444 in 32.32 seconds, max the same or 1/24 s); its setDisplayRefreshProperties() publishes what the
 //     slot returns as the registry dictionary IOMFBDisplayRefresh, whose displayMinRefreshInterval QuartzCore's
-//     AppleDisplay::update_display_limits stores and AppleInternalDisplay::heartbeat_rate falls back to;
+//     AppleDisplay::update_display_limits stores (+0x7a08) solely as AppleInternalDisplay::heartbeat_rate()'s pre-mode fallback
+//     (current_mode == -1); once a TimingElements mode is active, heartbeat_rate() and IOMFBDisplay::{hardware_,}refresh_rate()
+//     compute 65536.0 / mode_refresh_16_16 directly from the active mode;
 //   - the VBL tick, on absolute deadlines one period apart (a relative re-arm drifts by the work loop's latency every tick).
 // Portable (no kernel headers): NativeGopDisplay.cpp is the kernel side, tests/gop_host.cpp the host test.
 #pragma once
@@ -242,6 +244,99 @@ constexpr uint32_t packSwapWaitB(int32_t familyResult, int32_t ourResult)
 constexpr uint32_t packSwapWaitC(uint32_t lastCompleted, uint32_t options)
 {
     return (lastCompleted & 0x00ffffffu) | ((options & 0x7fu) << 24) | (options & 0x80000000u);
+}
+
+// AppleParavirtDisplay IDs of the first color and timing elements published in ColorElements / TimingElements.
+constexpr uint32_t kColorID = 100, kTimingID = 1000;
+
+enum class TimingAction : uint8_t { BadColor, BadTiming, Unchanged, Change };
+
+struct TimingSelection {
+    TimingAction action = TimingAction::BadTiming;
+    unsigned index = 0;
+    uint32_t hz = 0;
+};
+
+constexpr TimingSelection selectTiming(uint32_t colorID, uint32_t timingID, uint32_t activeHz,
+                                       const uint32_t *rates, unsigned count)
+{
+    if (colorID != kColorID)
+        return {TimingAction::BadColor, 0, 0};
+    if (!rates || !count)
+        return {TimingAction::BadTiming, 0, 0};
+    for (unsigned i = 0; i < count; ++i) {
+        if (timingID == kTimingID + i) {
+            const uint32_t hz = rates[i];
+            return {hz == activeHz ? TimingAction::Unchanged : TimingAction::Change, i, hz};
+        }
+    }
+    return {TimingAction::BadTiming, 0, 0};
+}
+
+// Prefer the panel's boot scanout rate on unconfigured WindowServer startup so cold boot never triggers an unsolicited
+// switch (nor picks 90 Hz from ascending element IDs); remaining modes rank by refresh rate (144 Hz > 90 Hz).
+constexpr uint32_t timingScore(uint32_t hz, uint32_t bootHz)
+{
+    return hz == bootHz ? 2000u : (1000u + hz);
+}
+
+constexpr uint64_t modeDeadline(uint64_t due, uint64_t now, uint64_t period)
+{
+    return due ? nextDeadline(0, now, period) : 0;
+}
+
+// IOMobileFramebufferGetDigitalOutMode (27.3 IOMobileFramebuffer.framework +0x29448) reads block 0x41 (44 bytes) via
+// IOMobileFramebufferUserClient::s_get_block -> IOMobileFramebufferLegacy::get_block (slot 333) and unpacks two little-endian
+// u32s at +4 (colorID) and +8 (timingID), which QuartzCore's IOMFBDisplay::fetch_current_iomfb_mode() matches against
+// ColorElements / TimingElements on boot and display wake.
+constexpr uint32_t kDigitalOutModeBlock = 0x41u;
+constexpr uint32_t kDigitalOutModeBlockBytes = 0x2cu;
+
+enum class BlockStatus : uint8_t { Ok, Unsupported, BadArgument };
+
+constexpr void writeLe32(uint8_t *dst, uint32_t v)
+{
+    dst[0] = static_cast<uint8_t>(v & 0xffu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+constexpr BlockStatus digitalOutModeBlockSize(uint32_t blockId, uint32_t *outSize)
+{
+    if (blockId != kDigitalOutModeBlock)
+        return BlockStatus::Unsupported;
+    if (!outSize)
+        return BlockStatus::BadArgument;
+    *outSize = kDigitalOutModeBlockBytes;
+    return BlockStatus::Ok;
+}
+
+constexpr BlockStatus digitalOutModeBlock(uint32_t blockId, uint32_t offset, const uint64_t *extraArgs,
+                                          uint32_t extraArgsCount, uint8_t *outBuf, uint64_t outSize,
+                                          uint32_t activeHz, const uint32_t *rates, unsigned count)
+{
+    (void)extraArgs;
+    if (blockId != kDigitalOutModeBlock)
+        return BlockStatus::Unsupported;
+    if (offset != 0 || extraArgsCount != 0 || !outBuf || outSize != kDigitalOutModeBlockBytes)
+        return BlockStatus::BadArgument;
+    if (!rates || !count)
+        return BlockStatus::Unsupported;
+    uint32_t timingID = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (rates[i] == activeHz) {
+            timingID = kTimingID + i;
+            break;
+        }
+    }
+    if (!timingID)
+        return BlockStatus::Unsupported;
+    for (uint32_t i = 0; i < kDigitalOutModeBlockBytes; ++i)
+        outBuf[i] = 0;
+    writeLe32(outBuf + 4, kColorID);
+    writeLe32(outBuf + 8, timingID);
+    return BlockStatus::Ok;
 }
 
 }   // namespace goprefresh

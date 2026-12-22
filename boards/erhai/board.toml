@@ -85,6 +85,10 @@ chromaticity = { red = [0.680, 0.320], green = [0.265, 0.690], blue = [0.150, 0.
 size_mm = [274, 193]
 # Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.
 active = [3392, 2400]
+# Stock OPD2413 vendor DTBO (qcom,mdss_dsi_panel_XN242_P_D_A0024_vid): shared DSI bit clock across DFPS modes,
+# and timing@0 (120 Hz) that ABL leaves scanning at boot.
+bit_clock_hz = 1362553947
+boot_hz = 120
 # Linux panel-novatek-nt36536.c, csot_xn242_dsc_cfg: DSC 1.2, bits per component, compressed bits per pixel, the slice
 # (width, height) and slices a DSI link, block prediction. The panel's decoder takes these from its own on-commands (the vendor
 # 0x91 block), never from a DCS PPS.
@@ -109,6 +113,13 @@ on_commands = [
   [0x66, 0xcc], [0x67, 0xc8], [0x6e, 0xb3], [0x6f, 0xd0], [0x70, 0x00], [0x71, 0xb3], [0xff, 0x10], [0xfb, 0x01], [0x90, 0x03],
   [0x91, 0x89, 0xa8, 0x00, 0x14, 0xd2, 0x00, 0x00, 0x00, 0x02, 0x38, 0x00, 0x0b, 0x05, 0x7a, 0x03, 0x37], [0x92, 0x10, 0xe0],
 ]
+
+# Stock OPD2413 vendor DTBO (qcom,mdss_dsi_panel_XN242_P_D_A0024_vid): one 1,362,553,947 Hz DSI bit clock
+# across all dynamic-FPS modes (dfps_immediate_porch_mode_both_hv_porch), no panel DCS commands on rate switch.
+[[display.panel.modes]]
+hz = 144
+horizontal_per_link = [34, 16, 20]
+vertical = [26, 2, 52]
 
 [[display.panel.modes]]
 hz = 120

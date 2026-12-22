@@ -326,7 +326,8 @@ inline uint32_t csiTimerRcg(unsigned n) { return erhaicamera::phyTimerRcg(n); }
 // panel's MDP needs) already holds it above low_svs, and any DRV-2 MMCX vote of ours would replace the boot's (need 0: the helper
 // sends nothing for a resource no client needs); the floor is still declared, so another client's MMCX
 // vote never goes below it. BCM MM1 on: the hf path qnm_camnoc_hf is one of MM1's nodes (ICC). The rest of the camera's interconnect paths (MM0 qns_mem_noc_hf, SH1, SH0/MC0/ACV for DDR, CN0 for the ahb
-// path) are not voted: the display (MM0, from the boot) and Sm8750Gpu (DDR at its host level, CN0) hold them above what a bounded
+// path) are not voted: the display (MM0, held above SM8750_MM_CAMERA_MM0_AB_KBPS / SM8750_MM_CAMERA_MM0_IB_KBPS in Sm8750MmVotes.h)
+// and Sm8750Gpu (DDR at its host level, CN0) hold them above what a bounded
 // RAW stream moves (4080 x 3072 RAW10 at 30 fps: 470 MB/s; Linux's hf_mnoc vote 472/926 MB/s).
 constexpr uint32_t kCamMxcNeed = 0x40, kCamMmcxNeed = 0, kCamMmcxFloor = 0x140;
 

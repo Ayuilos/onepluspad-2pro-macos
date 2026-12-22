@@ -34,7 +34,11 @@ constexpr uint32_t kDsiIntfMaster = 1u << 1, kDsiIntfSlave = 1u << 2, kIntfFlush
 constexpr uint32_t kFlushIntf = 1u << 31, kFlushDspp = 1u << 29, kDsppFlushPcc = 1u << 4;
 // INTF (msm dpu_hw_intf.c): INTF_STATUS bit 0 = the timing engine runs (get_status, core >= 5); INTF_CONFIG bit 31 = programmable
 // fetch on (setup_prg_fetch); INTF_FRAME_LINE_COUNT_EN = 3 turns both counters on (setup_timing_engine writes 3).
-constexpr uint32_t kIntfStatusOn = 1u, kIntfConfigProgFetch = 1u << 31, kCountersOn = 3u;
+constexpr uint32_t kIntfStatusOn = 1u, kIntfConfigActHEn = 1u << 29, kIntfConfigActVEn = 1u << 30,
+                   kIntfConfigProgFetch = 1u << 31, kIntfActDataHctl = 0x068, kCountersOn = 3u;
+// SM8750 DPU 12.0 INTF_CONFIG2 bits for DSI DFPS (Qualcomm sde_hw_intf.c): bit 24 peripheral flush, bit 28 programmable dynamic refresh.
+constexpr uint32_t kIntfConfig2PeriphFlush = 1u << 24, kIntfConfig2ProgDynref = 1u << 28,
+                   kIntfConfig2DfpsMask = kIntfConfig2PeriphFlush | kIntfConfig2ProgDynref;
 // The 120 Hz family's line time: 2310 lines at 120 Hz (dpu.md §2: refresh by HFP, 60 Hz = the same line with VFP + 2310), so a
 // VFP change keeps it: 1e9 / (120 * 2310) ns.
 constexpr uint32_t kLineNs = 3608;
@@ -58,7 +62,7 @@ constexpr uint32_t kDsiCmdDmaCtrl = 0x03c, kDsiDmaLength = 0x04c, kDsiAckErr = 0
                    kDsiTpgCtrl = 0x15c, kDsiTpgFifo = 0x17c, kDsiDmaCtrl1 = 0x390, kDsiShadow[3] = {0x1e4, 0x1e8, 0x1ec};
 
 // ------------------------------------------------------------------------------------------------------------ the guard
-inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1)
+inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1, bool modeTiming = false)
 {
   if (pa & 3u) return false;
   if (pa == kMdp + kTopIntrClear) return v && !(v & ~kUnderrunBits);
@@ -75,6 +79,13 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1)
     if (pa == intfReg(i, kIntfEn)) return v <= 1;
     if (pa == intfReg(i, kIntfConfig) || pa == intfReg(i, kIntfProgFetch)) return true;
     if (pa == intfReg(i, kIntfCountEn)) return v == kCountersOn;
+    if (modeTiming) {
+      const uint32_t timing[] = {kIntfHsyncCtl, kIntfVsyncPeriod, kIntfVsyncWidth, kIntfDispVStart, kIntfDispVEnd,
+                                 kIntfActVStart, kIntfActVEnd, kIntfDispHctl, kIntfActHctl, kIntfConfig2, kIntfDataHctl,
+                                 kIntfActDataHctl, kIntfProgDrStart};
+      for (uint32_t off : timing)
+        if (pa == intfReg(i, off)) return true;
+    }
   }
   for (unsigned d = 0; d < kDsppCount; ++d)
     if (pa == pccReg(d, 0) || (pa >= pccReg(d, 0x10) && pa <= pccReg(d, 0x30))) return true;
@@ -82,6 +93,13 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, int panelCtl = -1)
     if (panelCtl >= 0 && unsigned(panelCtl) < kCtlCount) {
       if (pa == dsiReg(l, kDsiSwReset)) return v <= 1;
       if (pa == dsiReg(l, kDsiClkCtrl)) return true;
+    }
+    if (modeTiming) {
+      if (pa == dsiReg(l, kDsiShadow[0])) return v <= 1;   // DSI_TIMING_FLUSH (+0x1e4): 1 arm, 0 disarm
+      if (pa == dsiReg(l, kDsiShadow[1])) return v <= 1;   // DSI_TIMING_DB_MODE (+0x1e8)
+      const uint32_t timing[] = {kDsiActiveH, kDsiActiveV, kDsiTotal, kDsiActiveHsync, kDsiVsyncVpos};
+      for (uint32_t off : timing)
+        if (pa == dsiReg(l, off)) return true;
     }
     const uint32_t at[] = {kDsiCtrl, kDsiCmdDmaCtrl, kDsiDmaLength, kDsiTrigDma, kDsiIntrCtrl, kDsiTpgCtrl, kDsiTpgFifo, kDsiDmaCtrl1,
                            kDsiShadow[2]};

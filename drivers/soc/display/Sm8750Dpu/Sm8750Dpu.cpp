@@ -38,6 +38,7 @@
 #include "DpuAhbVote.h"
 #include "DpuColdLink.h"
 #include "DpuFlipKernel.h"
+#include "DpuModeSwitch.h"
 #include "DpuPanel.h"
 #include "Sm8750DpuFlipClient.h"
 #include <Sm8750Bandwidth.h>
@@ -60,16 +61,67 @@ extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
 // The DRAM bandwidth of the scanout, by the mode it runs in: before the survey knows that, the most demanding one.
-static bool gScanning = true;
-static constinit uint32_t gScanoutKbps = [] {
-  uint32_t most = 0;
-  for (const Mode &m : kModes) most = scanoutKbps(m) > most ? scanoutKbps(m) : most;
-  return most;
-}();
+static IOLock *gBandwidthLock = nullptr;
+static constinit modes::ScanoutBandwidth gScanoutBw;
+
+static IOLock *bandwidthLock()
+{
+  IOLock *lock = __atomic_load_n(&gBandwidthLock, __ATOMIC_ACQUIRE);
+  if (lock) return lock;
+  IOLock *fresh = IOLockAlloc();
+  if (!fresh) return nullptr;
+  if (__atomic_compare_exchange_n(&gBandwidthLock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
+  IOLockFree(fresh);
+  return lock;
+}
+
 void scanoutBandwidth(bool on)
 {
-  __atomic_store_n(&gScanning, on, __ATOMIC_RELEASE);
-  sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, on ? __atomic_load_n(&gScanoutKbps, __ATOMIC_ACQUIRE) : 0, on ? kScanoutPeakKbps : 0);
+  IOLock *l = bandwidthLock();
+  gScanoutBw.setScanning(
+      on,
+      [l] { if (l) IOLockLock(l); },
+      [l] { if (l) IOLockUnlock(l); },
+      [](uint32_t avg, uint32_t peak) { sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, avg, peak); });
+}
+
+static void scanoutBandwidthRefresh()
+{
+  IOLock *l = bandwidthLock();
+  gScanoutBw.refresh(
+      [l] { if (l) IOLockLock(l); },
+      [l] { if (l) IOLockUnlock(l); },
+      [](uint32_t avg, uint32_t peak) { sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, avg, peak); });
+}
+
+void scanoutBandwidthRestore(uint32_t prevKbps)
+{
+  IOLock *l = bandwidthLock();
+  gScanoutBw.restoreKbps(
+      prevKbps,
+      [l] { if (l) IOLockLock(l); },
+      [l] { if (l) IOLockUnlock(l); },
+      [](uint32_t avg, uint32_t peak) { sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, avg, peak); });
+}
+
+namespace {
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+}
+
+bool scanoutBandwidthMode(uint32_t hz, bool settle, uint32_t *outPrevKbps)
+{
+  IOLock *l = bandwidthLock();
+  return gScanoutBw.setMode(
+      hz, settle,
+      [l] { if (l) IOLockLock(l); },
+      [l] { if (l) IOLockUnlock(l); },
+      [](uint32_t avg, uint32_t peak) { sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, avg, peak); },
+      [hz] {
+        const int rc = sm8750_bandwidth_settle();
+        if (rc) note("mode: DRAM bandwidth settle for %u Hz FAILED (%d)", hz, rc);
+        return rc;
+      },
+      outPrevKbps);
 }
 
 namespace {
@@ -488,10 +540,10 @@ void reportDsi(const Survey &s)
     const int m = matchMode(t, bonded);
     char mode[96];
     if (m >= 0)
-      snprintf(mode, sizeof mode, "Ubuntu's %u Hz mode (full-panel HFP %u, vtotal %u)", kModes[m].hz, kModes[m].hfp,
+      snprintf(mode, sizeof mode, "panel's %u Hz mode (full-panel HFP %u, vtotal %u)", kModes[m].hz, kModes[m].hfp,
                modeVtotal(kModes[m]));
     else
-      snprintf(mode, sizeof mode, "no Ubuntu mode (full-panel HFP %u)", bonded ? 2 * t.hfp : t.hfp);
+      snprintf(mode, sizeof mode, "no panel mode (full-panel HFP %u)", bonded ? 2 * t.hfp : t.hfp);
     note("dsi%u: ctrl %08x (%s, %s%s, %u lanes%s) hw %08x version %08x; per-link htotal %u (hsync %u hbp %u active %u hfp %u) vtotal %u "
          "(vsync %u vbp %u active %u vfp %u): %s; compression %s wc %u",
          i, d.ctrl, t.enabled ? "on" : "off", t.video ? "video" : "", t.command ? " command" : "", t.lanes,
@@ -738,6 +790,7 @@ bool Sm8750Dpu::start(IOService *provider)
          gArgs.level >= 2 ? "; then B1b (sm8750-dpu=2): the flips of sm8750-dpu-flip" : "");
   else note("level 1: loads only, nothing written%s", gArgs.level >= 2 ? "; then B1b (sm8750-dpu=2): the flips of sm8750-dpu-flip" : "");
   setProperty("sm8750-dpu", gArgs.level, 32);
+  (void)bandwidthLock();
   mapSleepPages();
   setProperty("IOPlatformSleepAction", 90000u, 32);
   dpuSlicesReadArgs();   // the survey may consult these options as soon as its thread runs
@@ -809,8 +862,9 @@ void Sm8750Dpu::run()
     reportColdImage(s);
     reportColdWords(s);
     if (const int m = s.dsiRead[0] ? matchMode(viewDsi(s.dsi[0]), true) : -1; m >= 0)
-      __atomic_store_n(&gScanoutKbps, scanoutKbps(kModes[m]), __ATOMIC_RELEASE);
-    scanoutBandwidth(__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE));
+      (void)scanoutBandwidthMode(kModes[m].hz, false, nullptr);
+    else
+      scanoutBandwidthRefresh();
   } else {
     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
   }
@@ -868,4 +922,5 @@ void Sm8750Dpu::run()
        (unsigned long long)gStores, gStores ? " (sm8750-dpu-ahb-vote's, GCC_DISP_AHB_CBCR only)" : "", gPageCount, gMapFailures);
   unmapAll();
   if (gArgs.level >= 2 && s.clocks.readable) flipRun(this, s, m, gArgs.smmu);   // B1b: DpuFlip.cpp, its own mappings and stores
+  else if (gArgs.level >= 2) stage(-6, "clocks not readable; B1b skipped");
 }

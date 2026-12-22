@@ -68,10 +68,30 @@ enum {
 // The BCM command word (Linux bcm-voter.c's encoding): bit 30 commit, bit 29 valid, x (average) 27:14, y (peak) 13:0.
 #define SM8750_MM_BCM_COMMIT 0x40000000u
 #define SM8750_MM_BCM_VALID 0x20000000u
+#define SM8750_MM_BCM_VOTE_MASK 0x3fffu
+#define SM8750_MM_BCM_VOTE_X_SHIFT 14u
+#define SM8750_MM_BCM_VOTE_SCALE 1000u   // Linux drivers/interconnect/qcom/icc-rpmh.c:236
+// Linux SM8750 camera hf_mnoc vote on MM0 (472/926 MB/s, CameraHw.h:328-331): Sm8750Camera does not vote MM0 itself, so
+// Sm8750Dpu includes this floor when voting MM0 on DRV-2.
+#define SM8750_MM_CAMERA_MM0_AB_KBPS 472000u
+#define SM8750_MM_CAMERA_MM0_IB_KBPS 926000u
 #define SM8750_MM_BCM_ON (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 1u)   // MM1 on: x 0, y 1 (its enable mask)
 #define SM8750_MM_BCM_OFF SM8750_MM_BCM_COMMIT                              // valid 0
-static inline uint32_t sm8750_mm_bcm_x(uint32_t w) { return (w >> 14) & 0x3fffu; }
-static inline uint32_t sm8750_mm_bcm_y(uint32_t w) { return w & 0x3fffu; }
+static inline uint32_t sm8750_mm_bcm_x(uint32_t w) { return (w >> SM8750_MM_BCM_VOTE_X_SHIFT) & SM8750_MM_BCM_VOTE_MASK; }
+static inline uint32_t sm8750_mm_bcm_y(uint32_t w) { return w & SM8750_MM_BCM_VOTE_MASK; }
+// Linux drivers/interconnect/qcom/bcm-voter.c bcm_div / icc-common.h qcom_bw_div (also WifiHw.h:291-296): a non-zero numerator below base rounds up to 1.
+static inline uint64_t sm8750_mm_bcm_div(uint64_t num, uint32_t base)
+{
+    if (!base) return 0;
+    if (num && num < base) return 1;
+    return num / base;
+}
+static inline uint32_t sm8750_mm_bcm_cmd(uint64_t vote_x, uint64_t vote_y)
+{
+    const uint32_t x = vote_x > SM8750_MM_BCM_VOTE_MASK ? SM8750_MM_BCM_VOTE_MASK : (uint32_t)vote_x;
+    const uint32_t y = vote_y > SM8750_MM_BCM_VOTE_MASK ? SM8750_MM_BCM_VOTE_MASK : (uint32_t)vote_y;
+    return SM8750_MM_BCM_COMMIT | ((x || y) ? SM8750_MM_BCM_VALID : 0u) | (x << SM8750_MM_BCM_VOTE_X_SHIFT) | y;
+}
 
 // Word indexes.
 static inline unsigned sm8750_mm_need_index(unsigned r, unsigned c) { return 4u * r + c; }
@@ -203,11 +223,11 @@ static inline uint32_t sm8750_mm_bcm_vote(const uint32_t *needs, unsigned n)
         if (!needs[i]) continue;
         any = 1;
         x += sm8750_mm_bcm_x(needs[i]);
-        if (x > 0x3fffu) x = 0x3fffu;
+        if (x > SM8750_MM_BCM_VOTE_MASK) x = SM8750_MM_BCM_VOTE_MASK;
         if (sm8750_mm_bcm_y(needs[i]) > y) y = sm8750_mm_bcm_y(needs[i]);
     }
     if (!any) return SM8750_MM_BCM_OFF;
-    return SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | x << 14 | y;
+    return SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | x << SM8750_MM_BCM_VOTE_X_SHIFT | y;
 }
 
 // ----------------------------------------------------------------------------------------------------------------- update

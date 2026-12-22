@@ -52,7 +52,9 @@
 #include "DpuPcc.h"
 #include "DpuNightShift.h"
 #include "DpuPanel.h"
+#include "DpuModeSwitch.h"
 #include "DpuFlipKernel.h"
+#include "Sm8750DpuFlipClient.h"
 #include "Sm8750DisplayFollow.h"
 #include "SleepScanout.h"
 #include "DpuCold.h"
@@ -81,19 +83,25 @@ void dpuSlicesStart(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
 void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
 void scanoutBandwidth(bool on);   // Sm8750Dpu.cpp
+bool scanoutBandwidthMode(uint32_t hz, bool settle, uint32_t *outPrevKbps = nullptr);   // Sm8750Dpu.cpp
+void scanoutBandwidthRestore(uint32_t prevKbps);   // Sm8750Dpu.cpp
 
 namespace {
 
 SliceArgs gA;
+uint32_t gFlipArg = 1;
 // The M5 trace ring, allocated once at the argument read when sm8750-dpu-panel=1: the 2048-row ring is ~131 KB, and in __DATA Sm8750Dpu
 // no longer fits the kext collection's native-kext data gaps (the y12o KC link: no room for a 0x432b0-byte __DATA, largest gap 0x29f9c).
 panel::TraceRing *gPanelTrace = nullptr;
 bool gArgsRead;
 
+bool modeWanted() { return gA.level >= 2 && gFlipArg >= 4; }
+
 void readSliceArgs()
 {
   if (gArgsRead) return;
   gA = readStartupArgs(PE_parse_boot_argn, PE_parse_boot_arg_str);
+  PE_parse_boot_argn("sm8750-dpu-flip", &gFlipArg, sizeof gFlipArg);
   // XN242 inherits the firmware video timing; KTZ8868 owns panel blanking.
   gA.panel = false;
   if (gA.level >= 2) gA.ahbVote = 1;
@@ -162,9 +170,81 @@ uintptr_t pageVa(uint64_t pa)
   return gPages[gPageCount++].va;
 }
 
+// AOP command database and RPMh constants shared between MM0 bandwidth voting and the cold sleep path.
+constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;   // AOP's command database (read only, copied once)
+constexpr unsigned kCmdDbVrm = 4;              // cmd-db's slave id of a VRM resource (Linux cmd-db.h CMD_DB_HW_VRM)
+constexpr uint32_t kVrmEnable = 0x4;           // qcom-rpmh-regulator.c RPMH_REGULATOR_REG_ENABLE
+constexpr uint32_t kRpmhActive = 0, kRpmhSleep = 2;
+constexpr uint32_t kMmTagDisplay = 0x44495350u;   // "DISP"
+// NOM_L1, what MMCX is at for the boot's 575 MHz MDP clock (the level the other clients' display floor names).
+constexpr uint32_t kMmcxNeed = 0x140;
+
+uint8_t *copyCmdDb()
+{
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
+  IODeviceMemory *m = db ? IODeviceMemory::withRange(kCmdDb, kCmdDbBytes) : nullptr;
+  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  if (m) m->release();
+  if (!map) {
+    if (db) IOFreeData(db, kCmdDbBytes);
+    return nullptr;
+  }
+  const uintptr_t va = uintptr_t(map->getVirtualAddress());
+  for (uint32_t i = 0; i < kCmdDbBytes; i += 4) {
+    const uint32_t w = rd32(va + i);
+    memcpy(db + i, &w, 4);
+  }
+  map->release();
+  return db;
+}
+
+// MM0 interconnect BCM (cmd-db slave 5, aux {le32 unit, le16 width, u8 vcd, u8 reserved}); initialized independently of coldInit().
+modes::ModeBandwidthVoter gModeBw;
+
+void mm0Init()
+{
+  if (gModeBw.mm0Ready) return;
+  uint8_t *db = copyCmdDb();
+  if (db) {
+    uint32_t addr = 0, ao = 0, al = 0;
+    if (!sm8750_mm_cmd_db(db, kCmdDbBytes, "MM0", SM8750_MM_SLAVE_BCM, &addr, &ao, &al) && al >= 8) {
+      uint32_t unit = 0;
+      uint16_t width = 0;
+      memcpy(&unit, db + ao, 4);
+      memcpy(&width, db + ao + 4, 2);
+      if (unit && width) {
+        gModeBw.mm0Addr = addr;
+        gModeBw.mm0Unit = unit;
+        gModeBw.mm0Width = width;
+        gModeBw.mm0Ready = true;
+        note("mode: cmd-db MM0 at %#x (unit %u, width %u)", gModeBw.mm0Addr, gModeBw.mm0Unit, gModeBw.mm0Width);
+      }
+    }
+    IOFreeData(db, kCmdDbBytes);
+  }
+  if (!gModeBw.mm0Ready) note("mode: cmd-db MM0 unavailable; mode switching disabled");
+}
+
 struct KernelIo {
-  // Firmware owns the fixed XN242 mode; no foreign-panel bandwidth transaction.
-  bool voteModeBandwidth(const Mode &) { return false; }
+  bool voteModeBandwidth(const Mode &m, bool settle = false)
+  {
+    return gModeBw.vote(
+        m, settle,
+        [](uint32_t hz, bool s, uint32_t *prevKbps) { return scanoutBandwidthMode(hz, s, prevKbps); },
+        [](uint32_t prevKbps) { scanoutBandwidthRestore(prevKbps); },
+        [](uint32_t addr, uint32_t word) {
+          const sm8750_rpmh_cmd c = {addr, word, 1u};
+          return sm8750_rpmh_write_batch(kRpmhActive, &c, 1);
+        },
+        [](bool ok, const modes::Mm0Vote &v, uint32_t hz, int rc) {
+          if (ok)
+            note("mode: MM0 vote %08x (x %u y %u, %u Hz, AB %llu IB %llu kB/s)", v.word, v.x, v.y, hz,
+                 (unsigned long long)v.abKbps, (unsigned long long)v.ibKbps);
+          else
+            note("mode: MM0 vote %08x (%u Hz, AB %llu IB %llu kB/s) FAILED (%d)", v.word, hz,
+                 (unsigned long long)v.abKbps, (unsigned long long)v.ibKbps, rc);
+        });
+  }
   uint32_t rd(uint64_t pa)
   {
     const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
@@ -177,8 +257,23 @@ struct KernelIo {
   }
   bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)
   {
-    if (!storeAllowed(pa, v, gA.panel && gA.panelEngines ? panelCtl : -1)) {
+    if (!storeAllowed(pa, v, gA.panel && gA.panelEngines ? panelCtl : -1, false)) {
       if (++gRefused <= 8) note("REFUSED store %#llx = %08x (not a register of the slices)", (unsigned long long)pa, v);
+      return false;
+    }
+    const uintptr_t va = pageVa(pa);
+    if (!va) {
+      ++gMapFailures;
+      return false;
+    }
+    ++gStores;
+    wr32(va + uintptr_t(pa & 0xfff), v);
+    return true;
+  }
+  bool wrMode(uint64_t pa, uint32_t v)
+  {
+    if (!storeAllowed(pa, v, -1, true)) {
+      if (++gRefused <= 8) note("REFUSED mode store %#llx = %08x", (unsigned long long)pa, v);
       return false;
     }
     const uintptr_t va = pageVa(pa);
@@ -258,10 +353,21 @@ struct Shared {
   panel::RequestGate panelGate;
   bool panelBusy = false, panelDone = false;
   IOReturn panelResult = kIOReturnNotReady;
+  uint32_t modeWant = 0;   // 0 nothing pending, else target Hz
+  uint64_t modeReqSeq = 0, modeDoneSeq = 0;
+  bool modeInitDone = false, modeReady = false;
+  IOReturn modeResult = kIOReturnNotReady;
+  uint32_t modeActiveHz = kPanelBootHz;
+  uint64_t modeMeasuredMhz = 0;
 } gS;
 
 // The worker's own state (only it touches these).
 LivePath gPath;
+uint64_t gBootPrefetchPclks[2];
+bool gModeHaveStagedFail, gModeHaveFirstFail;
+constexpr unsigned kModeHistorySlots = 8, kModeHistoryStride = 256, kModeHistoryOutBytes = kModeHistorySlots * kModeHistoryStride;
+char *gModeHistory, *gModeHistoryOut;
+uint32_t gModeSeq;
 bool gAsleep, gEnginesStopped, gPanelBroken, gPanelUnsafe, gPccBroken;
 panel::Fetch gPanelFetch;
 uint32_t gSleeps, gPccApplies, gPccFailures;
@@ -344,7 +450,7 @@ void logMatrix(const char *what, const pcc::Matrix &m)
        pcc::milli(m.m[2][1]), pcc::milli(m.m[2][2]));
 }
 
-bool pccApply(const pcc::Matrix &m, const char *why)
+bool pccApply(const pcc::Matrix &m, const char *why, bool publishNow = true)
 {
   const pcc::Apply a = pcc::apply(gIo, gPath, m, gA.pccNegative != 0);
   ++gPccApplies;
@@ -365,7 +471,7 @@ bool pccApply(const pcc::Matrix &m, const char *why)
     gPccBroken = true;
     note("pcc: off for this boot after %u failed writes", gPccFailures);
   }
-  publish();
+  if (publishNow) publish();
   return a.ok;
 }
 
@@ -702,6 +808,9 @@ void serve()
     gS.wake = false;
     const int want = gS.panelWant;
     gS.panelWant = -1;
+    const uint32_t modeWant = gS.modeWant;
+    const uint64_t modeTicket = gS.modeReqSeq;
+    gS.modeWant = 0;
     const bool nightShiftDirty = gS.nightShiftDirty, modeSet = gS.modeSet, displayWake = gS.displayWake;
     const uint32_t nightMatrices = gS.nightMatrixCalls, nightCorrections = gS.nightCorrectionCalls;
     gS.nightShiftDirty = gS.modeSet = gS.displayWake = false;
@@ -729,6 +838,101 @@ void serve()
     // synchronous caller is released, so the display comes back with its PCC), then the result handed to the waiting copy thread
     bool panelOk = true;
     if (want >= 0 && gA.panel) panelOk = want ? panelWake() : gAsleep || panelSleep();
+    if (modeWant) {
+      IOReturn mres = kIOReturnNotReady;
+      uint32_t activeHz = 0;
+      uint64_t measuredMhz = 0;
+      int32_t latchUs = -1, armLatchUs = -1, fetchLatchUs = -1;   // unlatched sentinels, matching DpuPcc.h Apply::latchUs
+      uint32_t frmDelta = 0, mdpDelta = 0, urStage = 0, urLine = 0;
+      uint32_t underruns = 0, latchUr = 0, steadyUr = 0, cfg2 = 0, drStart = 0;
+      const char *modeWhy = "unavailable";
+      bool pccNeedPublish = false, staged = false;
+      IOLock *flipLock = flipTransactionLock();
+      if (flipLock) {
+        IOLockLock(flipLock);
+        if (!flipPanelPaused() && !gAsleep && !gPanelUnsafe) {
+          const modes::SwitchResult r = modes::switchMode(gIo, modeWant, gA.ahbVote == 1, gBootPrefetchPclks);
+          staged = r.staged;
+          if (r.staged) reread("mode switch");
+          activeHz = r.activeHz;
+          measuredMhz = r.measuredMhz;
+          latchUs = r.latchUs;
+          armLatchUs = r.armLatchUs;
+          fetchLatchUs = r.fetchLatchUs;
+          frmDelta = r.frmDelta;
+          mdpDelta = r.mdpDelta;
+          urStage = r.urStage;
+          urLine = r.urLine;
+          underruns = r.underruns;
+          latchUr = r.latchUnderruns;
+          steadyUr = r.steadyUnderruns;
+          cfg2 = r.config2;
+          drStart = r.progDrStart;
+          modeWhy = r.why;
+          if (activeHz) {
+            flipSetRefreshHz(activeHz);
+            if (gA.nightShift && r.staged) nightShiftUpdateLocked(true, "mode switch");
+            else if (gA.pcc && !gPccBroken && r.staged && gPccLastValid) {
+              pccApply(gPccLast, "mode switch", false);
+              pccNeedPublish = true;
+            }
+          }
+          mres = r.ok ? kIOReturnSuccess : (r.staged ? kIOReturnIOError : kIOReturnNotReady);
+          note("mode: %u Hz -> %s (active %u Hz, %llu.%03llu Hz, latch %d/%d/%d us, df %u/%u ul %x:%u, ur %#x %#x/%#x, cfg2 %08x dr %u, staged %u)",
+               modeWant, r.why, activeHz, (unsigned long long)(measuredMhz / 1000), (unsigned long long)(measuredMhz % 1000),
+               r.armLatchUs, r.latchUs, r.fetchLatchUs, r.frmDelta, r.mdpDelta, r.urStage, r.urLine, r.underruns,
+               r.latchUnderruns, r.steadyUnderruns, r.config2, r.progDrStart, unsigned(r.staged));
+        }
+        IOLockUnlock(flipLock);
+      }
+      if (pccNeedPublish) publish();
+      if (gService) {
+        if (activeHz && measuredMhz) gService->setProperty("sm8750-dpu-refresh-mhz", measuredMhz, 64);
+        char status[240];
+        snprintf(status, sizeof status,
+                 "%u Hz -> %s (active %u Hz, %llu mHz, latch %d/%d/%d us, df %u/%u ul %x:%u, ur %#x (%#x/%#x), cfg2 %08x dr %u, staged %u)",
+                 modeWant, modeWhy, activeHz, (unsigned long long)measuredMhz, armLatchUs, latchUs, fetchLatchUs,
+                 frmDelta, mdpDelta, urStage, urLine, underruns, latchUr, steadyUr, cfg2, drStart, unsigned(staged));
+        gService->setProperty("sm8750-dpu-mode-status", status);
+        ++gModeSeq;
+        if (!gModeHistory) gModeHistory = static_cast<char *>(IOMallocZero(kModeHistorySlots * kModeHistoryStride));
+        if (!gModeHistoryOut) gModeHistoryOut = static_cast<char *>(IOMallocZero(kModeHistoryOutBytes));
+        if (gModeHistory && gModeHistoryOut) {
+          char *slot = gModeHistory + ((gModeSeq - 1u) % kModeHistorySlots) * kModeHistoryStride;
+          snprintf(slot, kModeHistoryStride, "#%u %s", gModeSeq, status);
+          const uint32_t count = gModeSeq < kModeHistorySlots ? gModeSeq : kModeHistorySlots;
+          const uint32_t first = gModeSeq - count;
+          size_t off = 0;
+          gModeHistoryOut[0] = '\0';
+          for (uint32_t k = 0; k < count && off + 2 < kModeHistoryOutBytes; ++k) {
+            const char *row = gModeHistory + ((first + k) % kModeHistorySlots) * kModeHistoryStride;
+            const int n = snprintf(gModeHistoryOut + off, kModeHistoryOutBytes - off, "%s%s", k ? " | " : "", row);
+            if (n <= 0) break;
+            off += size_t(n) < (kModeHistoryOutBytes - off) ? size_t(n) : (kModeHistoryOutBytes - off - 1);
+          }
+          gService->setProperty("sm8750-dpu-mode-history", gModeHistoryOut);
+        }
+        if (mres == kIOReturnSuccess) {
+          gModeHaveStagedFail = false;
+        } else {
+          if (!gModeHaveFirstFail) {
+            gModeHaveFirstFail = true;
+            gService->setProperty("sm8750-dpu-mode-first-fail", status);
+          }
+          if (staged || !gModeHaveStagedFail) {
+            if (staged) gModeHaveStagedFail = true;
+            gService->setProperty("sm8750-dpu-mode-last-fail", status);
+          }
+        }
+      }
+      IOLockLock(gLock);
+      gS.modeResult = mres;
+      if (activeHz || staged) gS.modeActiveHz = activeHz;
+      gS.modeMeasuredMhz = measuredMhz;
+      gS.modeDoneSeq = modeTicket;
+      IOLockWakeup(gLock, &gS.modeDoneSeq, false);
+      IOLockUnlock(gLock);
+    }
     if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
     if (gA.nightShift) {
       if (want >= 0 && gA.panel) {
@@ -779,22 +983,39 @@ void serve()
   }
 }
 
+void workerFail(int32_t st, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void workerFail(int32_t st, const char *fmt, ...)
+{
+  sm8750_dpu_slices_stage = st;
+  va_list ap;
+  va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+  IOLockLock(gLock);
+  gS.modeReady = false;
+  gS.modeInitDone = true;
+  IOLockWakeup(gLock, &gS.modeInitDone, false);
+  IOLockWakeup(gLock, &gS.modeDoneSeq, false);
+  IOLockUnlock(gLock);
+}
+
 void worker(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "sm8750-dpu-slices");
   sm8750_dpu_slices_stage = 1;
   // The survey first (<= 120 s): its stages 1..5; B1b (sm8750-dpu=2) goes on with 6..8 (negative when a flip step failed: not ours).
-  const int readyStage = gA.panel && gA.level >= 2 ? 8 : 5;
+  const int requiredStage = (gA.panel && gA.level >= 2) ? 8 : 5;
+  const int readyStage = (requiredStage == 8 || modeWanted()) ? 8 : 5;
   for (unsigned i = 0; i < 1200 && sm8750_dpu_stage >= 0 && sm8750_dpu_stage < readyStage; ++i) IOSleep(100);
-  if ((sm8750_dpu_stage >= 0 && sm8750_dpu_stage < readyStage) || (sm8750_dpu_stage < 0 && sm8750_dpu_stage > -6)) {
-    sm8750_dpu_slices_stage = -1;
-    note("slices: off: the survey failed at stage %d", -sm8750_dpu_stage);
+  const bool surveyFailed = (sm8750_dpu_stage >= 0 && sm8750_dpu_stage < 5) || (sm8750_dpu_stage < 0 && sm8750_dpu_stage > -6);
+  const bool flipReady = sm8750_dpu_stage >= 8;
+  if (surveyFailed || (requiredStage == 8 && !flipReady)) {
+    workerFail(-1, "slices: off: stopped at stage %d (wanted %d)", sm8750_dpu_stage, requiredStage);
     return;
   }
   sm8750_dpu_slices_stage = 2;
   if (!premap()) {
-    sm8750_dpu_slices_stage = -2;
-    note("slices: off: a register page did not map (%u mapped)", gPageCount);
+    workerFail(-2, "slices: off: a register page did not map (%u mapped)", gPageCount);
     return;
   }
   const LivePath p = readPath(gIo, gA.ahbVote == 1);
@@ -803,11 +1024,12 @@ void worker(void *, wait_result_t)
        p.why, p.ctl, p.ctlTop, p.intfActive, p.intfMaster, p.lms, p.dspps, p.link[0].en, p.link[0].status, p.link[0].frame,
        p.link[1].en, p.link[1].status, p.link[1].frame);
   if (!p.ok) {
-    sm8750_dpu_slices_stage = -2;
-    note("slices: off: %s (nothing written)", p.why);
+    workerFail(-2, "slices: off: %s (nothing written)", p.why);
     return;
   }
   gPath = p;
+  if (modeWanted() && flipReady) mm0Init();
+  else if (modeWanted()) note("mode: off: B1b stopped at stage %d (wanted 8); PCC/Night Shift unaffected", sm8750_dpu_stage);
   if (gA.panel) {
     const CounterInit init = initCounters(gIo, gPath);
     gPanelBroken = !init.moving;
@@ -831,13 +1053,32 @@ void worker(void *, wait_result_t)
     panelStart();
   }
   sm8750_dpu_slices_stage = 6;
-  note("slices: serving (pcc %s, panel %s)",
-       gPccBroken ? "off" : gA.nightShift ? "Night Shift" : gA.pcc ? "on" : "off", gA.panel && !gPanelBroken ? "on" : "off");
+  note("slices: serving (pcc %s, panel %s, mode %s)",
+       gPccBroken ? "off" : gA.nightShift ? "Night Shift" : gA.pcc ? "on" : "off", gA.panel && !gPanelBroken ? "on" : "off",
+       modeWanted() && flipReady && gModeBw.mm0Ready ? "on" : "off");
+  const bool modeReady = modeWanted() && flipReady && gModeBw.mm0Ready;
+  if (modeReady && gService) {
+    const modes::SavedTiming bt = modes::readTiming(gIo);
+    char status[192];
+    snprintf(status, sizeof status,
+             "boot %u Hz: cfg %08x cfg2 %08x fetch %08x dr %08x actV %08x-%08x actH %08x actDH %08x",
+             bt.hz, bt.config[0], bt.config2[0], bt.progFetch[0], bt.progDrStart[0],
+             bt.actVStart[0], bt.actVEnd[0], bt.actHctl[0], bt.actDataHctl[0]);
+    gService->setProperty("sm8750-dpu-mode-boot", status);
+    gService->setProperty("sm8750-dpu-mode-status", status);
+  }
   publish();
   IOLockLock(gLock);
   gS.panelGate.ready = gA.panel && !gPanelBroken;
+  gS.modeReady = modeReady;
+  gS.modeInitDone = true;
+  IOLockWakeup(gLock, &gS.modeInitDone, false);
   IOLockUnlock(gLock);
   serve();
+  IOLockLock(gLock);
+  gS.modeReady = false;
+  IOLockWakeup(gLock, &gS.modeDoneSeq, false);
+  IOLockUnlock(gLock);
 }
 
 }  // namespace
@@ -847,7 +1088,7 @@ void dpuSlicesReadArgs() { readSliceArgs(); }
 
 bool dpuSlicesWanted()
 {
-  return gA.wanted();
+  return gA.wanted() || modeWanted();
 }
 
 namespace {
@@ -963,13 +1204,6 @@ sleep_scanout::DisplayPolicy readDisplayPolicy()
 // section's own maps, made at start. A capture that refuses keeps the backlight-only sleep; a power-off step that fails takes back
 // what it took down, a rebuild that fails leaves the display dark: either turns the cold path off for the boot. Nothing is loaded
 // from a display block the rebuild did not power (the gate is read first).
-constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;   // AOP's command database (read only, copied once)
-constexpr unsigned kCmdDbVrm = 4;              // cmd-db's slave id of a VRM resource (Linux cmd-db.h CMD_DB_HW_VRM)
-constexpr uint32_t kVrmEnable = 0x4;           // qcom-rpmh-regulator.c RPMH_REGULATOR_REG_ENABLE
-constexpr uint32_t kRpmhActive = 0, kRpmhSleep = 2;
-constexpr uint32_t kMmTagDisplay = 0x44495350u;   // "DISP"
-// NOM_L1, what MMCX is at for the boot's 575 MHz MDP clock (the level the other clients' display floor names).
-constexpr uint32_t kMmcxNeed = 0x140;
 
 struct ColdRegion {
   uint64_t pa;
@@ -1134,24 +1368,15 @@ void coldInit()
   gColdSnap = why ? nullptr : static_cast<cold::Snapshot *>(IOMallocZero(sizeof(cold::Snapshot)));
   if (!why && !gColdSnap) why = "no memory for the capture";
   if (!why) {
-    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
-    IODeviceMemory *m = db ? IODeviceMemory::withRange(kCmdDb, kCmdDbBytes) : nullptr;
-    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-    if (m) m->release();
-    if (map) {
-      const uintptr_t va = uintptr_t(map->getVirtualAddress());
-      for (uint32_t i = 0; i < kCmdDbBytes; i += 4) {
-        const uint32_t w = rd32(va + i);
-        memcpy(db + i, &w, 4);
-      }
-      map->release();
+    uint8_t *db = copyCmdDb();
+    if (db) {
       if (sm8750_mm_cmd_db(db, kCmdDbBytes, kPanelVddio, kCmdDbVrm, &gColdLdo, nullptr, nullptr)) why = "cmd-db has no panel vddio";
       else if (gColdConfigured >= cold::kMdssDepth && sm8750_mm_cmd_db_arc(db, kCmdDbBytes, "mmcx.lvl", &gColdMmcx))
         why = "cmd-db has no mmcx.lvl";
+      IOFreeData(db, kCmdDbBytes);
     } else {
       why = "cmd-db could not be read";
     }
-    if (db) IOFreeData(db, kCmdDbBytes);
   }
   if (!why && gColdConfigured >= cold::kMdssDepth) {
     gColdVotes.words = sm8750_mm_votes;
@@ -1401,9 +1626,13 @@ void dpuSlicesStart(IOService *dpu)
   gService = dpu;
   updateSleepFlags();
   thread_t t = nullptr;
-  if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE) || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
+  if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     sm8750_dpu_slices_stage = -1;
-    note("slices: FAILED: no lock or no thread; nothing written");
+    note("slices: FAILED: no lock; nothing written");
+    return;
+  }
+  if (kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
+    workerFail(-1, "slices: FAILED: no thread; nothing written");
     return;
   }
   if (!gA.panel && gA.nightShift && !startDisplayFollow())
@@ -1520,6 +1749,53 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     }
     IOLockUnlock(gLock);
     *result = f.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+    return true;
+  }
+  if (name->isEqualTo(kSm8750DpuModeFunction)) {
+    auto *req = static_cast<Sm8750DpuModeRequest *>(p1);
+    if (!req || req->size < sizeof(Sm8750DpuModeRequest) || req->version != kSm8750DpuModeVersion) {
+      *result = kIOReturnBadArgument;
+      return true;
+    }
+    if (!modes::findMode(req->hz)) {
+      req->activeHz = 0;
+      req->measuredMhz = 0;
+      *result = kIOReturnUnsupported;
+      return true;
+    }
+    if (!modeWanted()) {
+      req->activeHz = kPanelBootHz;
+      req->measuredMhz = 0;
+      *result = kIOReturnNotReady;
+      return true;
+    }
+    IOLockLock(gLock);
+    while (!gS.modeInitDone) IOLockSleep(gLock, &gS.modeInitDone, THREAD_UNINT);
+    if (!gS.modeReady) {
+      req->activeHz = gS.modeActiveHz;
+      req->measuredMhz = gS.modeMeasuredMhz;
+      *result = kIOReturnNotReady;
+    } else if (gS.modeReqSeq != gS.modeDoneSeq) {
+      *result = kIOReturnBusy;
+    } else {
+      const uint64_t ticket = ++gS.modeReqSeq;
+      gS.modeWant = req->hz;
+      gS.wake = true;
+      IOLockWakeup(gLock, &gS, false);
+      // Every hardware wait inside switchMode() is bounded (kLatchTimeoutUs + RPMh TCS); wait for the worker's exact ticket reply
+      // so caller and hardware cannot diverge on a premature timeout.
+      while (gS.modeDoneSeq != ticket && gS.modeReady) IOLockSleep(gLock, &gS.modeDoneSeq, THREAD_UNINT);
+      if (gS.modeDoneSeq == ticket) {
+        req->activeHz = gS.modeActiveHz;
+        req->measuredMhz = gS.modeMeasuredMhz;
+        *result = gS.modeResult;
+      } else {
+        req->activeHz = gS.modeActiveHz;
+        req->measuredMhz = gS.modeMeasuredMhz;
+        *result = kIOReturnNotReady;
+      }
+    }
+    IOLockUnlock(gLock);
     return true;
   }
   if (gA.panel && name->isEqualTo("Sm8750DpuPanel")) {
