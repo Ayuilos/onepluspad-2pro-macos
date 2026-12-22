@@ -55,7 +55,7 @@ Demos and development updates are published on Xiaohongshu (RED) as [yzddmr6](ht
 | ✅ | Low Power Mode | When turned on in System Settings, both CPU clusters run at up to about 2.4 GHz (the prime cluster about 2.25 GHz) and the GPU at up to 342 MHz |
 | 🟡 | Sleep and wake | Deep sleep, with the chip's core power domain off; the display and its link are powered off in sleep; Wi‑Fi reconnects after wake; closing the cover turns the screen off. Only the power key wakes the tablet from sleep; wakes scheduled by the system do not fire yet |
 | ✅ | Thermal protection | Reads hardware temperatures and throttles automatically when overheating |
-| 🟡 | Camera | The front camera is a system camera that FaceTime, Photo Booth, browsers and other apps can use; the rear camera takes photos only through the ErhaiCamera app; fixed focus |
+| 🟡 | Camera | Both front and rear cameras are registered as system cameras (front by default) that FaceTime, Photo Booth, browsers and other apps can select; one active stream at a time with immediate busy reporting on the other; fixed focus |
 | ✅ | Flashlight | Run `erhai-torch on` or `erhai-torch off` in Terminal |
 | ✅ | Multi-boot | Coexists with Ubuntu and Android; switches via the bilingual EN/ZH touch UniXNU boot picker, the menu bar or `boot-switch` |
 | ✅ | Menu bar | [ErhaiStatus](https://github.com/yzddmr6/ErhaiStatus): clean icon bar; Bento popover shows CPU, memory, charging protocol/power and expandable full telemetry; quick controls for auto-rotation, keeping awake and reversing mouse and trackpad scrolling separately; restarts into Ubuntu or Android in one click; checks for updates |
