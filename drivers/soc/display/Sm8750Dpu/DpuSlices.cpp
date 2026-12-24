@@ -258,7 +258,8 @@ struct KernelIo {
   bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)
   {
     if (!storeAllowed(pa, v, gA.panel && gA.panelEngines ? panelCtl : -1, false)) {
-      if (++gRefused <= 8) note("REFUSED store %#llx = %08x (not a register of the slices)", (unsigned long long)pa, v);
+      if (ml_get_interrupts_enabled() && ++gRefused <= 8)
+        note("REFUSED store %#llx = %08x (not a register of the slices)", (unsigned long long)pa, v);
       return false;
     }
     const uintptr_t va = pageVa(pa);
@@ -273,7 +274,7 @@ struct KernelIo {
   bool wrMode(uint64_t pa, uint32_t v)
   {
     if (!storeAllowed(pa, v, -1, true)) {
-      if (++gRefused <= 8) note("REFUSED mode store %#llx = %08x", (unsigned long long)pa, v);
+      if (ml_get_interrupts_enabled() && ++gRefused <= 8) note("REFUSED mode store %#llx = %08x", (unsigned long long)pa, v);
       return false;
     }
     const uintptr_t va = pageVa(pa);
@@ -358,12 +359,39 @@ struct Shared {
   bool modeInitDone = false, modeReady = false;
   IOReturn modeResult = kIOReturnNotReady;
   uint32_t modeActiveHz = kPanelBootHz;
+  uint32_t activeHtotal = 0, activeVtotal = 0;
+  // Derived from board.toml kPanelBootHz (ErhaiDpuBoard.h) until worker() reads hardware timing.
+  uint64_t activePeriodNs = 1000000000ull / kPanelBootHz;
   uint64_t modeMeasuredMhz = 0;
+  bool vtotalPending = false;
+  uint32_t vtotalWant = 0;
+  uint64_t vtotalReqSeq = 0, vtotalDoneSeq = 0;
+  IOReturn vtotalResult = kIOReturnNotReady;
 } gS;
 
 // The worker's own state (only it touches these).
 LivePath gPath;
 uint64_t gBootPrefetchPclks[2];
+slices::Frames gRateAnchor;
+uint32_t gRateAnchorLine;
+uint64_t gRateVerifyDueMs;
+uint32_t gRateVerifyHtotal, gRateVerifyVtotal;
+uint32_t gRateVerifyArmedGen;
+volatile uint32_t gRateVerifyGen;
+
+// Atomic (INTF1/2 frame counters, INTF1 line counter) read for sub-frame rate verification (DpuHw.h kIntfLineCount).
+slices::Frames sampleFrameLine(uint32_t *outLine)
+{
+  slices::Frames f = slices::readFrames(gIo);
+  uint32_t line = gIo.rd(intfReg(1, kIntfLineCount));
+  const slices::Frames f2 = slices::readFrames(gIo);
+  if (f2.f[0] != f.f[0]) {
+    f = f2;
+    line = gIo.rd(intfReg(1, kIntfLineCount));
+  }
+  if (outLine) *outLine = line;
+  return f;
+}
 bool gModeHaveStagedFail, gModeHaveFirstFail;
 constexpr unsigned kModeHistorySlots = 8, kModeHistoryStride = 256, kModeHistoryOutBytes = kModeHistorySlots * kModeHistoryStride;
 char *gModeHistory, *gModeHistoryOut;
@@ -698,6 +726,35 @@ bool panelSleep()
 {
   if (gAsleep || gPanelBroken) return false;
   flipPanelBegin();
+  if (modeWanted() && gLock) {
+    IOLockLock(gLock);
+    const bool ready = gS.modeReady;
+    IOLockUnlock(gLock);
+    if (ready) {
+      const modes::SavedTiming cur = modes::readTiming(gIo);
+      if (const Mode *m = cur.familyHz ? modes::findMode(cur.familyHz) : nullptr) {
+        const cold::LinkTiming lt = cold::linkTiming(*m);
+        if (cur.vtotal > lt.vtotal) {
+          const modes::FramePeriodResult fr = modes::switchFramePeriod(gIo, lt.vtotal, gA.ahbVote == 1, gBootPrefetchPclks, true);
+          if (fr.activeVtotal && fr.htotal) {
+            flipSetFrameTiming(modes::scanHzRounded(fr.htotal, fr.activeVtotal), fr.activeVtotal, fr.activePeriodNs);
+            if (gService) {
+              gService->setProperty("sm8750-dpu-vtotal", uint64_t(fr.activeVtotal), 32);
+              if (fr.measuredMhz) gService->setProperty("sm8750-dpu-refresh-mhz", fr.measuredMhz, 64);
+            }
+            IOLockLock(gLock);
+            if (fr.familyHz) gS.modeActiveHz = fr.familyHz;
+            gS.activeHtotal = fr.htotal;
+            gS.activeVtotal = fr.activeVtotal;
+            gS.activePeriodNs = fr.activePeriodNs;
+            if (fr.measuredMhz) gS.modeMeasuredMhz = fr.measuredMhz;
+            IOLockUnlock(gLock);
+          }
+          gRateVerifyDueMs = 0;
+        }
+      }
+    }
+  }
   const LivePath live = readPath(gIo, gA.ahbVote == 1);
   if (!live.ok || live.ctl != gPath.ctl) {
     flipPanelEnd(false);
@@ -797,6 +854,7 @@ void serve()
   for (;;) {
     IOLockLock(gLock);
     uint64_t due = nextAlive;
+    if (gRateVerifyDueMs && gRateVerifyDueMs < due) due = gRateVerifyDueMs;
     if (!gS.wake) {
       const uint64_t now = nowMs();
       if (due > now) {
@@ -811,6 +869,10 @@ void serve()
     const uint32_t modeWant = gS.modeWant;
     const uint64_t modeTicket = gS.modeReqSeq;
     gS.modeWant = 0;
+    const bool vtotalPending = gS.vtotalPending;
+    const uint32_t vtotalWant = gS.vtotalWant;
+    const uint64_t vtotalTicket = gS.vtotalReqSeq;
+    gS.vtotalPending = false;
     const bool nightShiftDirty = gS.nightShiftDirty, modeSet = gS.modeSet, displayWake = gS.displayWake;
     const uint32_t nightMatrices = gS.nightMatrixCalls, nightCorrections = gS.nightCorrectionCalls;
     gS.nightShiftDirty = gS.modeSet = gS.displayWake = false;
@@ -840,8 +902,8 @@ void serve()
     if (want >= 0 && gA.panel) panelOk = want ? panelWake() : gAsleep || panelSleep();
     if (modeWant) {
       IOReturn mres = kIOReturnNotReady;
-      uint32_t activeHz = 0;
-      uint64_t measuredMhz = 0;
+      uint32_t activeHz = 0, activeHtotal = 0, activeVtotal = 0;
+      uint64_t activePeriodNs = 0, measuredMhz = 0;
       int32_t latchUs = -1, armLatchUs = -1, fetchLatchUs = -1;   // unlatched sentinels, matching DpuPcc.h Apply::latchUs
       uint32_t frmDelta = 0, mdpDelta = 0, urStage = 0, urLine = 0;
       uint32_t underruns = 0, latchUr = 0, steadyUr = 0, cfg2 = 0, drStart = 0;
@@ -855,6 +917,9 @@ void serve()
           staged = r.staged;
           if (r.staged) reread("mode switch");
           activeHz = r.activeHz;
+          activeHtotal = r.activeHtotal;
+          activeVtotal = r.activeVtotal;
+          activePeriodNs = r.activePeriodNs;
           measuredMhz = r.measuredMhz;
           latchUs = r.latchUs;
           armLatchUs = r.armLatchUs;
@@ -870,7 +935,14 @@ void serve()
           drStart = r.progDrStart;
           modeWhy = r.why;
           if (activeHz) {
-            flipSetRefreshHz(activeHz);
+            if (!activeHtotal || !activeVtotal || !activePeriodNs) {
+              const modes::SavedTiming nowT = modes::readTiming(gIo);
+              activeHtotal = nowT.htotal;
+              activeVtotal = nowT.vtotal;
+              activePeriodNs = modes::framePeriodNs(activeHtotal, activeVtotal);
+            }
+            const uint32_t scanHz = (activeHtotal && activeVtotal) ? modes::scanHzRounded(activeHtotal, activeVtotal) : activeHz;
+            flipSetFrameTiming(scanHz, activeVtotal, activePeriodNs);
             if (gA.nightShift && r.staged) nightShiftUpdateLocked(true, "mode switch");
             else if (gA.pcc && !gPccBroken && r.staged && gPccLastValid) {
               pccApply(gPccLast, "mode switch", false);
@@ -885,9 +957,11 @@ void serve()
         }
         IOLockUnlock(flipLock);
       }
+      gRateVerifyDueMs = 0;
       if (pccNeedPublish) publish();
       if (gService) {
         if (activeHz && measuredMhz) gService->setProperty("sm8750-dpu-refresh-mhz", measuredMhz, 64);
+        if (activeVtotal) gService->setProperty("sm8750-dpu-vtotal", uint64_t(activeVtotal), 32);
         char status[240];
         snprintf(status, sizeof status,
                  "%u Hz -> %s (active %u Hz, %llu mHz, latch %d/%d/%d us, df %u/%u ul %x:%u, ur %#x (%#x/%#x), cfg2 %08x dr %u, staged %u)",
@@ -928,10 +1002,111 @@ void serve()
       IOLockLock(gLock);
       gS.modeResult = mres;
       if (activeHz || staged) gS.modeActiveHz = activeHz;
+      if (activeHtotal) gS.activeHtotal = activeHtotal;
+      if (activeVtotal) gS.activeVtotal = activeVtotal;
+      if (activePeriodNs) gS.activePeriodNs = activePeriodNs;
       gS.modeMeasuredMhz = measuredMhz;
       gS.modeDoneSeq = modeTicket;
+      if (vtotalPending) {
+        gS.vtotalResult = mres;
+        gS.vtotalDoneSeq = vtotalTicket;
+        IOLockWakeup(gLock, &gS.vtotalDoneSeq, false);
+      }
       IOLockWakeup(gLock, &gS.modeDoneSeq, false);
       IOLockUnlock(gLock);
+    } else if (vtotalPending) {
+      IOReturn vres = kIOReturnNotReady;
+      modes::FramePeriodResult r{};
+      slices::Frames anchorF{};
+      uint32_t anchorLine = 0;
+      IOLock *flipLock = flipTransactionLock();
+      if (flipLock) {
+        IOLockLock(flipLock);
+        if (!flipPanelPaused() && !gAsleep && !gPanelUnsafe) {
+          r = modes::switchFramePeriod(gIo, vtotalWant, gA.ahbVote == 1, gBootPrefetchPclks, true);
+          if (r.activeVtotal && r.htotal) {
+            const uint32_t scanHz = modes::scanHzRounded(r.htotal, r.activeVtotal);
+            flipSetFrameTiming(scanHz, r.activeVtotal, r.activePeriodNs);
+            if (r.staged) reread("frame period");
+            if (r.ok) anchorF = sampleFrameLine(&anchorLine);
+          }
+          vres = r.ok ? kIOReturnSuccess : (r.staged ? kIOReturnIOError : kIOReturnNotReady);
+          if (!r.ok || r.staged) {
+            note("vrr: vtotal %u -> %s (family %u Hz, active %u/%u, %llu.%03llu Hz, latch %d us, ur %#x)",
+                 vtotalWant, r.why, r.familyHz, r.htotal, r.activeVtotal,
+                 (unsigned long long)(r.measuredMhz / 1000), (unsigned long long)(r.measuredMhz % 1000),
+                 r.latchUs, r.underruns);
+          }
+        }
+        IOLockUnlock(flipLock);
+      }
+      if (r.ok && r.activeVtotal && r.htotal) {
+        gRateAnchor = anchorF;
+        gRateAnchorLine = anchorLine;
+        gRateVerifyHtotal = r.htotal;
+        gRateVerifyVtotal = r.activeVtotal;
+        gRateVerifyArmedGen = __atomic_load_n(&gRateVerifyGen, __ATOMIC_ACQUIRE);
+        gRateVerifyDueMs = r.staged ? (nowMs() + 200u) : 0u;
+      } else {
+        gRateVerifyDueMs = 0u;
+      }
+      if (gService) {
+        if (r.activeVtotal) gService->setProperty("sm8750-dpu-vtotal", uint64_t(r.activeVtotal), 32);
+        if (r.measuredMhz) gService->setProperty("sm8750-dpu-refresh-mhz", r.measuredMhz, 64);
+      }
+      IOLockLock(gLock);
+      gS.vtotalResult = vres;
+      if (r.familyHz) gS.modeActiveHz = r.familyHz;
+      if (r.htotal) gS.activeHtotal = r.htotal;
+      if (r.activeVtotal) gS.activeVtotal = r.activeVtotal;
+      if (r.activePeriodNs) gS.activePeriodNs = r.activePeriodNs;
+      if (r.measuredMhz) gS.modeMeasuredMhz = r.measuredMhz;
+      gS.vtotalDoneSeq = vtotalTicket;
+      IOLockWakeup(gLock, &gS.vtotalDoneSeq, false);
+      IOLockUnlock(gLock);
+    }
+    if (gRateVerifyDueMs && nowMs() >= gRateVerifyDueMs) {
+      gRateVerifyDueMs = 0;
+      uint64_t verifiedMhz = 0;
+      IOLock *flipLock = flipTransactionLock();
+      if (flipLock && __atomic_load_n(&gRateVerifyGen, __ATOMIC_ACQUIRE) == gRateVerifyArmedGen) {
+        IOLockLock(flipLock);
+        if (!flipPanelPaused() && !gAsleep && !gPanelUnsafe && gRateVerifyHtotal && gRateVerifyVtotal &&
+            __atomic_load_n(&gRateVerifyGen, __ATOMIC_ACQUIRE) == gRateVerifyArmedGen) {
+          uint32_t nowLine = 0;
+          const slices::Frames nowF = sampleFrameLine(&nowLine);
+          const uint32_t ur = gIo.modeUnderruns();
+          if (!ur && nowF.us > gRateAnchor.us + 100000u) {
+            const uint32_t df0 = nowF.f[0] - gRateAnchor.f[0];
+            const uint32_t df1 = nowF.f[1] - gRateAnchor.f[1];
+            const int64_t diff = int64_t(df0) - int64_t(df1);
+            if (df0 >= 2 && df1 >= 2 && diff >= -1 && diff <= 1) {
+              const uint64_t dtUs = nowF.us - gRateAnchor.us;
+              const uint32_t aLine = gRateAnchorLine < gRateVerifyVtotal ? gRateAnchorLine : 0u;
+              const uint32_t bLine = nowLine < gRateVerifyVtotal ? nowLine : 0u;
+              const int64_t elapsedLines = int64_t(uint64_t(df0) * gRateVerifyVtotal) + int64_t(bLine) - int64_t(aLine);
+              if (elapsedLines > 0) {
+                const uint64_t denom = dtUs * uint64_t(gRateVerifyVtotal);
+                const uint64_t mhz = (uint64_t(elapsedLines) * 1000000000ull + denom / 2) / denom;
+                slices::Rate r{};
+                r.frames[0] = df0;
+                r.frames[1] = df1;
+                r.us = dtUs;
+                r.milliHz = mhz;
+                r.lockstep = true;
+                if (modes::rateMatchesPeriod(r, gRateVerifyHtotal * gRateVerifyVtotal)) verifiedMhz = mhz;
+              }
+            }
+          }
+        }
+        IOLockUnlock(flipLock);
+      }
+      if (verifiedMhz && gService) {
+        gService->setProperty("sm8750-dpu-refresh-mhz", verifiedMhz, 64);
+        IOLockLock(gLock);
+        gS.modeMeasuredMhz = verifiedMhz;
+        IOLockUnlock(gLock);
+      }
     }
     if (colorDirty && gA.pcc) pccUpdate(false, "macOS's matrices");
     if (gA.nightShift) {
@@ -996,6 +1171,7 @@ void workerFail(int32_t st, const char *fmt, ...)
   gS.modeInitDone = true;
   IOLockWakeup(gLock, &gS.modeInitDone, false);
   IOLockWakeup(gLock, &gS.modeDoneSeq, false);
+  IOLockWakeup(gLock, &gS.vtotalDoneSeq, false);
   IOLockUnlock(gLock);
 }
 
@@ -1057,8 +1233,26 @@ void worker(void *, wait_result_t)
        gPccBroken ? "off" : gA.nightShift ? "Night Shift" : gA.pcc ? "on" : "off", gA.panel && !gPanelBroken ? "on" : "off",
        modeWanted() && flipReady && gModeBw.mm0Ready ? "on" : "off");
   const bool modeReady = modeWanted() && flipReady && gModeBw.mm0Ready;
+  uint32_t bootHtotal = 0, bootVtotal = 0;
+  // Derived from board.toml kPanelBootHz (ErhaiDpuBoard.h) until boot timing is read below.
+  uint64_t bootPeriodNs = 1000000000ull / kPanelBootHz;
   if (modeReady && gService) {
     const modes::SavedTiming bt = modes::readTiming(gIo);
+    bootHtotal = bt.htotal;
+    bootVtotal = bt.vtotal;
+    if (bootHtotal && bootVtotal) {
+      bootPeriodNs = modes::framePeriodNs(bootHtotal, bootVtotal);
+      flipSetFrameTiming(bt.familyHz ? bt.familyHz : kPanelBootHz, bootVtotal, bootPeriodNs);
+      for (unsigned l = 0; l < 2; ++l) {
+        if ((bt.config[l] & kIntfConfigProgFetch) && !gBootPrefetchPclks[l]) {
+          uint64_t pclks = 0;
+          if (modes::extractPrefetchPclks(bt.intf[l].vsyncPeriod, bt.intf[l].dispVEnd, bt.progFetch[l], &pclks,
+                                          bt.intf[l].hsyncCtl >> 16))
+            gBootPrefetchPclks[l] = pclks;
+        }
+      }
+      gService->setProperty("sm8750-dpu-vtotal", uint64_t(bootVtotal), 32);
+    }
     char status[192];
     snprintf(status, sizeof status,
              "boot %u Hz: cfg %08x cfg2 %08x fetch %08x dr %08x actV %08x-%08x actH %08x actDH %08x",
@@ -1071,6 +1265,9 @@ void worker(void *, wait_result_t)
   IOLockLock(gLock);
   gS.panelGate.ready = gA.panel && !gPanelBroken;
   gS.modeReady = modeReady;
+  if (bootHtotal) gS.activeHtotal = bootHtotal;
+  if (bootVtotal) gS.activeVtotal = bootVtotal;
+  gS.activePeriodNs = bootPeriodNs;
   gS.modeInitDone = true;
   IOLockWakeup(gLock, &gS.modeInitDone, false);
   IOLockUnlock(gLock);
@@ -1078,6 +1275,7 @@ void worker(void *, wait_result_t)
   IOLockLock(gLock);
   gS.modeReady = false;
   IOLockWakeup(gLock, &gS.modeDoneSeq, false);
+  IOLockWakeup(gLock, &gS.vtotalDoneSeq, false);
   IOLockUnlock(gLock);
 }
 
@@ -1577,6 +1775,7 @@ void sleepScanoutPreSleep()
   const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
   const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
   const auto out = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, open, why, gSleepState);
+  if (out.ok) __atomic_add_fetch(&gRateVerifyGen, 1u, __ATOMIC_RELEASE);
   if (!out.ok) flipPanelEnd(false);
   gSleepScanoutStopped = gSleepState.stopped;
   publishScanout(gSleepSvc);
@@ -1604,6 +1803,25 @@ void sleepScanoutPostResume()
         if (rebuilt) cold::interruptsOn(gColdIo, *gColdSnap);
       } else { gSleepState.stoppedMask = 0; gSleepState.stopped = false; }
       flipPanelEnd(!powered);
+      __atomic_add_fetch(&gRateVerifyGen, 1u, __ATOMIC_RELEASE);
+      if (powered && gLock) {
+        IOLockLock(gLock);
+        const bool ready = gS.modeReady;
+        IOLockUnlock(gLock);
+        if (ready) {
+          const modes::SavedTiming nowT = modes::readTiming(gIo);
+          if (nowT.htotal && nowT.vtotal) {
+            const uint64_t perNs = modes::framePeriodNs(nowT.htotal, nowT.vtotal);
+            flipSetFrameTiming(modes::scanHzRounded(nowT.htotal, nowT.vtotal), nowT.vtotal, perNs);
+            IOLockLock(gLock);
+            if (nowT.familyHz) gS.modeActiveHz = nowT.familyHz;
+            gS.activeHtotal = nowT.htotal;
+            gS.activeVtotal = nowT.vtotal;
+            gS.activePeriodNs = perNs;
+            IOLockUnlock(gLock);
+          }
+        }
+      }
     }
     gSleepScanoutStopped = gSleepState.stopped;
     publishScanout(gSleepSvc);
@@ -1751,6 +1969,79 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     *result = f.ok ? kIOReturnSuccess : kIOReturnUnsupported;
     return true;
   }
+  if (name->isEqualTo(kSm8750DpuFramePeriodFunction)) {
+    auto *req = static_cast<Sm8750DpuFramePeriodRequest *>(p1);
+    if (!req || req->size < sizeof(Sm8750DpuFramePeriodRequest) || req->version != kSm8750DpuFramePeriodVersion) {
+      *result = kIOReturnBadArgument;
+      return true;
+    }
+    if (!modeWanted()) {
+      req->activeHz = kPanelBootHz;
+      req->activeHtotal = req->activeVtotal = 0;
+      req->activePeriodNs = 0;
+      req->measuredMhz = 0;
+      req->reqSeq = req->doneSeq = 0;
+      req->lastResult = kIOReturnNotReady;
+      *result = kIOReturnNotReady;
+      return true;
+    }
+    IOLockLock(gLock);
+    if (!gS.modeReady) {
+      req->activeHz = gS.modeActiveHz;
+      req->activeHtotal = gS.activeHtotal;
+      req->activeVtotal = gS.activeVtotal;
+      req->activePeriodNs = gS.activePeriodNs;
+      req->measuredMhz = gS.modeMeasuredMhz;
+      req->reqSeq = gS.vtotalReqSeq;
+      req->doneSeq = gS.vtotalDoneSeq;
+      req->lastResult = gS.vtotalResult;
+      *result = kIOReturnNotReady;
+    } else if (req->queryOnly != 0) {
+      req->activeHz = gS.modeActiveHz;
+      req->activeHtotal = gS.activeHtotal;
+      req->activeVtotal = gS.activeVtotal;
+      req->activePeriodNs = gS.activePeriodNs;
+      req->measuredMhz = gS.modeMeasuredMhz;
+      req->reqSeq = gS.vtotalReqSeq;
+      req->doneSeq = gS.vtotalDoneSeq;
+      req->lastResult = gS.vtotalResult;
+      *result = kIOReturnSuccess;
+    } else if (req->async != 0) {
+      const uint64_t ticket = ++gS.vtotalReqSeq;
+      gS.vtotalWant = req->vtotal;
+      gS.vtotalPending = true;
+      gS.wake = true;
+      IOLockWakeup(gLock, &gS, false);
+      req->activeHz = gS.modeActiveHz;
+      req->activeHtotal = gS.activeHtotal;
+      req->activeVtotal = gS.activeVtotal;
+      req->activePeriodNs = gS.activePeriodNs;
+      req->measuredMhz = gS.modeMeasuredMhz;
+      req->reqSeq = ticket;
+      req->doneSeq = gS.vtotalDoneSeq;
+      req->lastResult = gS.vtotalResult;
+      *result = kIOReturnSuccess;
+    } else {
+      const uint64_t ticket = ++gS.vtotalReqSeq;
+      gS.vtotalWant = req->vtotal;
+      gS.vtotalPending = true;
+      gS.wake = true;
+      IOLockWakeup(gLock, &gS, false);
+      while (int64_t(gS.vtotalDoneSeq - ticket) < 0 && gS.modeReady)
+        IOLockSleep(gLock, &gS.vtotalDoneSeq, THREAD_UNINT);
+      req->activeHz = gS.modeActiveHz;
+      req->activeHtotal = gS.activeHtotal;
+      req->activeVtotal = gS.activeVtotal;
+      req->activePeriodNs = gS.activePeriodNs;
+      req->measuredMhz = gS.modeMeasuredMhz;
+      req->reqSeq = ticket;
+      req->doneSeq = gS.vtotalDoneSeq;
+      req->lastResult = gS.vtotalResult;
+      *result = int64_t(gS.vtotalDoneSeq - ticket) >= 0 ? gS.vtotalResult : kIOReturnNotReady;
+    }
+    IOLockUnlock(gLock);
+    return true;
+  }
   if (name->isEqualTo(kSm8750DpuModeFunction)) {
     auto *req = static_cast<Sm8750DpuModeRequest *>(p1);
     if (!req || req->size < sizeof(Sm8750DpuModeRequest) || req->version != kSm8750DpuModeVersion) {
@@ -1759,12 +2050,16 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     }
     if (!modes::findMode(req->hz)) {
       req->activeHz = 0;
+      req->activeVtotal = 0;
+      req->activePeriodNs = 0;
       req->measuredMhz = 0;
       *result = kIOReturnUnsupported;
       return true;
     }
     if (!modeWanted()) {
       req->activeHz = kPanelBootHz;
+      req->activeVtotal = 0;
+      req->activePeriodNs = 0;
       req->measuredMhz = 0;
       *result = kIOReturnNotReady;
       return true;
@@ -1773,6 +2068,8 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     while (!gS.modeInitDone) IOLockSleep(gLock, &gS.modeInitDone, THREAD_UNINT);
     if (!gS.modeReady) {
       req->activeHz = gS.modeActiveHz;
+      req->activeVtotal = gS.activeVtotal;
+      req->activePeriodNs = gS.activePeriodNs;
       req->measuredMhz = gS.modeMeasuredMhz;
       *result = kIOReturnNotReady;
     } else if (gS.modeReqSeq != gS.modeDoneSeq) {
@@ -1785,15 +2082,11 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
       // Every hardware wait inside switchMode() is bounded (kLatchTimeoutUs + RPMh TCS); wait for the worker's exact ticket reply
       // so caller and hardware cannot diverge on a premature timeout.
       while (gS.modeDoneSeq != ticket && gS.modeReady) IOLockSleep(gLock, &gS.modeDoneSeq, THREAD_UNINT);
-      if (gS.modeDoneSeq == ticket) {
-        req->activeHz = gS.modeActiveHz;
-        req->measuredMhz = gS.modeMeasuredMhz;
-        *result = gS.modeResult;
-      } else {
-        req->activeHz = gS.modeActiveHz;
-        req->measuredMhz = gS.modeMeasuredMhz;
-        *result = kIOReturnNotReady;
-      }
+      req->activeHz = gS.modeActiveHz;
+      req->activeVtotal = gS.activeVtotal;
+      req->activePeriodNs = gS.activePeriodNs;
+      req->measuredMhz = gS.modeMeasuredMhz;
+      *result = (gS.modeDoneSeq == ticket) ? gS.modeResult : kIOReturnNotReady;
     }
     IOLockUnlock(gLock);
     return true;

@@ -28,6 +28,7 @@ namespace sm8750display {
 enum : int { kUnknown = -1, kOff = 0, kOn = 1 };
 constexpr const char *kPowerKey = "sm8750-display-power";
 constexpr const char *kMessagesKey = "sm8750-display-power-messages";
+constexpr const char *kInputBoostFunction = "NativeGopDisplayInputBoost";
 
 // The property as a state: -1 absent (no NativeGopDisplay, or before WindowServer's first power call), 0 off, 1 on.
 inline int
@@ -140,6 +141,20 @@ public:
 	bool interested() const { return __atomic_load_n(&interested_, __ATOMIC_ACQUIRE) != 0; }
 	bool evented() const { return __atomic_load_n(&marked_, __ATOMIC_ACQUIRE) != 0 || changes() != 0; }
 	uint32_t changes() const { return __atomic_load_n(&messages_, __ATOMIC_ACQUIRE); }
+	IOService *
+	copyDisplay() const
+	{
+		if (lock_ == nullptr) {
+			return nullptr;
+		}
+		IOLockLock(lock_);
+		IOService *d = (__atomic_load_n(&stopped_, __ATOMIC_ACQUIRE) == 0) ? display_ : nullptr;
+		if (d != nullptr) {
+			d->retain();
+		}
+		IOLockUnlock(lock_);
+		return d;
+	}
 
 private:
 	static bool

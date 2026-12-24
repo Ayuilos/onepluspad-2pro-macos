@@ -47,7 +47,8 @@ constexpr uint32_t kTpgFifo = 0x30006u;
 constexpr uint32_t kDmaBroadcast = 1u << 31, kDmaMaster = 1u << 30, kDmaFromBuffer = 1u << 28, kDmaLowPower = 1u << 26;
 constexpr uint32_t kTrigDmaMask = 7u, kTrigDmaSw = 4u, kTrigBlockDmaInFrame = 1u << 12;
 constexpr uint32_t kDmaCtrl1Bit = 1u << 1;
-constexpr uint32_t kDmaDoneTimeoutUs = 50000, kDmaBusyTimeoutUs = 20000, kEngineStopUs = 40000, kEngineStartUs = 50000;
+// Linux drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h KICKOFF_TIMEOUT_MS = 84 ms (> 2.5 frames at 30 Hz VRR floor).
+constexpr uint32_t kDmaDoneTimeoutUs = 84000, kDmaBusyTimeoutUs = 20000, kEngineStopUs = 84000, kEngineStartUs = 84000;
 constexpr uint32_t kPanelReplyTimeoutMs = 1500;
 
 // Owned by the request lock. If a dispatched transition failed, the caller may still have a wake to complete.
@@ -512,7 +513,7 @@ Engines startEngines(Io &io, const LivePath &p, const Fetch &fetch, Trace &trace
     e.rate = measureRate(io, 100, trace);
   }
   if (e.refused) e.why = "the store guard refused a store";
-  else if (!on) e.why = "a timing engine did not report running within 50 ms";
+  else if (!on) e.why = "a timing engine did not report running within 84 ms";
   else if (e.latchUs < 0) e.why = "the INTF wake flush did not latch";
   else if (io.rd(intfReg(1, kIntfEn)) != 1 || io.rd(intfReg(2, kIntfEn)) != 1) e.why = "both INTF enable requests did not read back";
   else if (!e.rate.milliHz) e.why = "the frame counter did not move after the start";

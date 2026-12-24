@@ -49,6 +49,8 @@
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
 #include "../Sm8750Dpu/DpuHw.h"
 #include "SurfacePixels.h"
+#include "../Sm8750Dpu/DpuColdLink.h"
+#include "Sm8750DisplayFollow.h"
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopScale.h"
 #include "GopDensity.h"
@@ -369,6 +371,8 @@ public:
     bool are_timings_enabled() const override;
     IOReturn do_power_state_change_gated() override;
     IOReturn get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) const override;
+    using IOMobileFramebufferLegacy::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
 
 private:
     // The rate the panel scans out at (the board's first mode), told through every interface WindowServer reads
@@ -663,6 +667,8 @@ private:
     IOReturn waitGpu(const Job &job, uint32_t *fence);
     const OSSymbol *fDpuVsyncSymbol = nullptr;
     const OSSymbol *fDpuModeSymbol = nullptr;
+    const OSSymbol *fDpuFramePeriodSymbol = nullptr;
+    const OSSymbol *fInputBoostSymbol = nullptr;
     IOCommandGate *fModeGate = nullptr;
     bool fModeSwitching = false;
     bool fModeClosing = false;
@@ -678,11 +684,34 @@ private:
     };
     struct ModeFinishArgs {
         uint32_t activeHz = 0;
+        uint32_t activeVtotal = 0;
+        uint64_t activePeriodNs = 0;
     };
     static IOReturn beginModeAction(OSObject *owner, void *arg0, void *, void *, void *);
     static IOReturn finishModeAction(OSObject *owner, void *arg0, void *, void *, void *);
     IOReturn beginModeGated(ModeBeginArgs *args);
     IOReturn finishModeGated(const ModeFinishArgs *args);
+    IOTimerEventSource *fVrrIdleTimer = nullptr;
+    IOInterruptEventSource *fBoostEvent = nullptr;
+    IOLock *fVrrReqLock = nullptr;
+    goprefresh::VrrController fVrr{};
+    goprefresh::VtotalRequestTracker fVtotalReq{};
+    volatile uint32_t fCeilingVtotal = 0;
+    volatile uint32_t fActiveVtotal = 0;
+    volatile uint64_t fActualPeriodNs = 0;
+    volatile uint64_t fTouchBoostUntilNs = 0;
+    volatile uint32_t fPeriodEpoch = 0;
+    uint32_t fSeenPeriodEpoch = 0;
+    static const sm8750dpu::Mode *findPanelMode(uint32_t hz);
+    static uint64_t panelLineNs(uint32_t hz);
+    static uint64_t panelPeriodNs(uint32_t htotal, uint32_t vtotal);
+    void configureVrrForMode(uint32_t hz);
+    void resetVrrRequests();
+    void armVrrIdleTimer(uint32_t ms = 2000u);
+    bool callDpuFramePeriod(uint32_t vtotal, bool async, bool queryOnly, Sm8750DpuFramePeriodRequest *outReq);
+    bool dispatchVrrVtotal(uint32_t wantVt, uint64_t nowNs);
+    static void vrrIdleFired(OSObject *, IOTimerEventSource *);
+    static void boostAction(OSObject *, IOInterruptEventSource *, int);
     IOInterruptEventSource *fVsyncEvent = nullptr;
     bool fDpuVsyncRegistered = false;
     bool fHwVsyncLive = false;
@@ -696,6 +725,7 @@ private:
     uint64_t fPendingRelbufAbs = 0;
     uint64_t fHwVsyncTicks = 0;
     bool vsyncClientsWanted() const;
+    uint64_t nominalPeriodAbs() const;
     uint64_t effectivePeriodAbs() const;
     void dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs);
     bool swapNotDue(IOMFBSwapIORequest *swap) const;
@@ -703,7 +733,7 @@ private:
     void ensureDpuVsync();
     void dpuVsyncActivity();
     void dpuVsyncDisable();
-    static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq);
+    static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq, uint64_t periodNs, uint32_t vtotal);
     static void vsyncAction(OSObject *, IOInterruptEventSource *, int);
     IOLock *fSwapWaitLock = nullptr;
     gopswap::SwapChainTimeline fSwapTimeline{};
@@ -884,6 +914,8 @@ bool NativeGopDisplay::start(IOService *provider)
     fGpuFrameSymbol = OSSymbol::withCStringNoCopy(kGpuFrameFunction);
     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuVsyncFunction);
     fDpuModeSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuModeFunction);
+    fDpuFramePeriodSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuFramePeriodFunction);
+    fInputBoostSymbol = OSSymbol::withCStringNoCopy(sm8750display::kInputBoostFunction);
     PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
     fCopyThreads = 6;
     PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
@@ -1056,6 +1088,7 @@ bool NativeGopDisplay::start(IOService *provider)
     fShotEpoch = 0;
     fCopyLock = IOLockAlloc();
     fSwapWaitLock = IOLockAlloc();
+    fVrrReqLock = IOLockAlloc();
     fModeSwitching = false;
     fModeClosing = false;
     fMultiMode = false;
@@ -1064,7 +1097,7 @@ bool NativeGopDisplay::start(IOService *provider)
     fSwapWaitActive = 0;
     fSubmittingSwaps = 0;
     thread_t copier = nullptr;
-    if (!fCopyLock || !fSwapWaitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
+    if (!fCopyLock || !fSwapWaitLock || !fVrrReqLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
         GOPLOG("no copy thread\n");
         if (fCopyLock)
             IOLockFree(fCopyLock);
@@ -1072,6 +1105,9 @@ bool NativeGopDisplay::start(IOService *provider)
         if (fSwapWaitLock)
             IOLockFree(fSwapWaitLock);
         fSwapWaitLock = nullptr;
+        if (fVrrReqLock)
+            IOLockFree(fVrrReqLock);
+        fVrrReqLock = nullptr;
         OSSafeReleaseNULL(fScanoutMap);
         fScanout = nullptr;
         return false;
@@ -1146,9 +1182,15 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fDpuFlipSymbol);
     OSSafeReleaseNULL(fDpuVsyncSymbol);
     OSSafeReleaseNULL(fDpuModeSymbol);
+    OSSafeReleaseNULL(fDpuFramePeriodSymbol);
+    OSSafeReleaseNULL(fInputBoostSymbol);
+    OSSafeReleaseNULL(fVrrIdleTimer);
+    OSSafeReleaseNULL(fBoostEvent);
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
+    if (IOLock *vrrLock = __atomic_exchange_n(&fVrrReqLock, static_cast<IOLock *>(nullptr), __ATOMIC_ACQ_REL))
+        IOLockFree(vrrLock);
 }
 
 // Called by IOMobileFramebufferLegacy::start before it creates the default surface and registers the service (it tests bit 0).
@@ -1189,6 +1231,15 @@ bool NativeGopDisplay::start_hardware()
         OSSafeReleaseNULL(fVsyncEvent);
         GOPLOG("no work-loop source for hardware vsync ticks: keeping software timer\n");
     }
+    fVrrIdleTimer = IOTimerEventSource::timerEventSource(this, vrrIdleFired);
+    if (!fVrrIdleTimer || getWorkLoop()->addEventSource(fVrrIdleTimer) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(fVrrIdleTimer);
+    }
+    fBoostEvent = IOInterruptEventSource::interruptEventSource(this, boostAction);
+    if (!fBoostEvent || getWorkLoop()->addEventSource(fBoostEvent) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(fBoostEvent);
+    }
+    configureVrrForMode(hz);
     fVBL->enable();
     if (IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(waitLock);
@@ -1232,6 +1283,15 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
         fVBL->cancelTimeout();
         getWorkLoop()->removeEventSource(fVBL);
         OSSafeReleaseNULL(fVBL);
+    }
+    if (fVrrIdleTimer) {
+        fVrrIdleTimer->cancelTimeout();
+        getWorkLoop()->removeEventSource(fVrrIdleTimer);
+        OSSafeReleaseNULL(fVrrIdleTimer);
+    }
+    if (fBoostEvent) {
+        getWorkLoop()->removeEventSource(fBoostEvent);
+        OSSafeReleaseNULL(fBoostEvent);
     }
     if (fJobDone)   // released in stop(), once the copy thread (which fires it) has ended
         getWorkLoop()->removeEventSource(fJobDone);
@@ -1510,10 +1570,204 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fVBLDue = mach_absolute_time() + effPeriod / 2;
         return fVBL->setTimeoutUS(static_cast<UInt32>(waitUs));
     }
-    uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &period);
+    const uint64_t period = effectivePeriodAbs();
     fVBLDue = goprefresh::nextDeadline(fVBLDue, mach_absolute_time(), period);   // a submission mid-period keeps the phase
     return fVBL->wakeAtTime(fVBLDue);
+}
+
+const sm8750dpu::Mode *NativeGopDisplay::findPanelMode(uint32_t hz)
+{
+    for (const sm8750dpu::Mode &m : sm8750dpu::kModes)
+        if (m.hz == hz)
+            return &m;
+    return nullptr;
+}
+
+uint64_t NativeGopDisplay::panelLineNs(uint32_t hz)
+{
+    const sm8750dpu::Mode *m = findPanelMode(hz);
+    if (!m)
+        return 0;
+    constexpr uint64_t pclkHz = (sm8750dpu::kPanelBitClockHz * sm8750dpu::cold::kLanes) / sm8750dpu::cold::kRgbBpp;
+    static_assert(pclkHz != 0);
+    const uint32_t htotal = sm8750dpu::cold::linkTiming(*m).htotal;
+    return htotal ? ((uint64_t(htotal) * 1000000000ull + pclkHz / 2) / pclkHz) : 0ull;
+}
+
+uint64_t NativeGopDisplay::panelPeriodNs(uint32_t htotal, uint32_t vtotal)
+{
+    constexpr uint64_t pclkHz = (sm8750dpu::kPanelBitClockHz * sm8750dpu::cold::kLanes) / sm8750dpu::cold::kRgbBpp;
+    static_assert(pclkHz != 0);
+    return (htotal && vtotal)
+               ? ((uint64_t(htotal) * uint64_t(vtotal) * 1000000000ull + pclkHz / 2) / pclkHz)
+               : 0ull;
+}
+
+void NativeGopDisplay::resetVrrRequests()
+{
+    if (IOLock *l = __atomic_load_n(&fVrrReqLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(l);
+        fVtotalReq.reset();
+        IOLockUnlock(l);
+    }
+}
+
+void NativeGopDisplay::configureVrrForMode(uint32_t hz)
+{
+    const sm8750dpu::Mode *m = findPanelMode(hz);
+    const sm8750dpu::cold::LinkTiming lt = m ? sm8750dpu::cold::linkTiming(*m) : sm8750dpu::cold::LinkTiming{};
+    const uint32_t baseVt = lt.vtotal ? lt.vtotal : 2658u;
+    const uint64_t perNs = lt.htotal ? panelPeriodNs(lt.htotal, baseVt) : goprefresh::periodNs(hz ? hz : 60u);
+    fVrr.configure(hz ? hz : 60u, baseVt, goprefresh::kVrrMinHz, true);
+    __atomic_store_n(&fCeilingVtotal, baseVt, __ATOMIC_RELEASE);
+    __atomic_store_n(&fActiveVtotal, baseVt, __ATOMIC_RELEASE);
+    __atomic_store_n(&fActualPeriodNs, perNs, __ATOMIC_RELEASE);
+    resetVrrRequests();
+    __atomic_add_fetch(&fPeriodEpoch, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+    if (fMultiMode && fDisplayOn)
+        armVrrIdleTimer(2000u);
+}
+
+void NativeGopDisplay::armVrrIdleTimer(uint32_t ms)
+{
+    if (!fVrrIdleTimer || !fMultiMode)
+        return;
+    fVrrIdleTimer->setTimeoutMS(ms);
+}
+
+bool NativeGopDisplay::callDpuFramePeriod(uint32_t vtotal, bool async, bool queryOnly, Sm8750DpuFramePeriodRequest *outReq)
+{
+    if (!fMultiMode || !fDpuFramePeriodSymbol)
+        return false;
+    IOService *dpu = lookupDpuForVsync(true);
+    if (!dpu)
+        return false;
+    Sm8750DpuFramePeriodRequest req{};
+    req.size = sizeof(req);
+    req.version = kSm8750DpuFramePeriodVersion;
+    req.vtotal = vtotal;
+    req.async = async ? 1u : 0u;
+    req.queryOnly = queryOnly ? 1u : 0u;
+    if (dpu->callPlatformFunction(fDpuFramePeriodSymbol, false, &req, nullptr, nullptr, nullptr) != kIOReturnSuccess)
+        return false;
+    if (req.activeVtotal)
+        __atomic_store_n(&fActiveVtotal, req.activeVtotal, __ATOMIC_RELEASE);
+    if (req.activePeriodNs) {
+        const uint64_t prevNs = __atomic_exchange_n(&fActualPeriodNs, req.activePeriodNs, __ATOMIC_ACQ_REL);
+        if (prevNs != req.activePeriodNs) {
+            __atomic_add_fetch(&fPeriodEpoch, 1u, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+        }
+    }
+    if (outReq)
+        *outReq = req;
+    return true;
+}
+
+bool NativeGopDisplay::dispatchVrrVtotal(uint32_t wantVt, uint64_t nowNs)
+{
+    IOLock *l = __atomic_load_n(&fVrrReqLock, __ATOMIC_ACQUIRE);
+    if (!l || !wantVt)
+        return false;
+    IOLockLock(l);
+    uint32_t hwVt = __atomic_load_n(&fActiveVtotal, __ATOMIC_ACQUIRE);
+    goprefresh::VtotalDispatch act = fVtotalReq.evaluate(wantVt, hwVt, nowNs);
+    if (act == goprefresh::VtotalDispatch::QueryThenDecide) {
+        Sm8750DpuFramePeriodRequest q{};
+        if (callDpuFramePeriod(0u, true, true, &q)) {
+            hwVt = q.activeVtotal ? q.activeVtotal : __atomic_load_n(&fActiveVtotal, __ATOMIC_ACQUIRE);
+            fVtotalReq.reconcileQuery(hwVt, q.doneSeq);
+            act = fVtotalReq.evaluate(wantVt, hwVt, nowNs);
+            if (act == goprefresh::VtotalDispatch::QueryThenDecide)
+                act = goprefresh::VtotalDispatch::Noop;
+        } else {
+            act = goprefresh::VtotalDispatch::Noop;
+        }
+    }
+    bool ok = true;
+    if (act == goprefresh::VtotalDispatch::Enqueue) {
+        Sm8750DpuFramePeriodRequest req{};
+        ok = callDpuFramePeriod(wantVt, true, false, &req);
+        if (ok) {
+            fVtotalReq.recordEnqueued(wantVt, req.reqSeq, nowNs);
+            fVtotalReq.reconcileQuery(req.activeVtotal, req.doneSeq);
+        }
+    }
+    IOLockUnlock(l);
+    return ok;
+}
+
+void NativeGopDisplay::vrrIdleFired(OSObject *owner, IOTimerEventSource *)
+{
+    auto *display = static_cast<NativeGopDisplay *>(owner);
+    if (!display->fMultiMode || display->fModeSwitching || (display->fPowerPublished && !display->fPowerPublishedOn))
+        return;
+    if (display->anySwapQueueActive()) {
+        display->armVrrIdleTimer(250u);
+        return;
+    }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t boostUntil = __atomic_load_n(&display->fTouchBoostUntilNs, __ATOMIC_ACQUIRE);
+    if (boostUntil > nowNs) {
+        const uint32_t boostVt = display->fVrr.onTouchBoost(nowNs, boostUntil);
+        display->dispatchVrrVtotal(boostVt, nowNs);
+        const bool latched = __atomic_load_n(&display->fActiveVtotal, __ATOMIC_ACQUIRE) == boostVt;
+        display->armVrrIdleTimer(latched ? 2000u : 40u);
+        return;
+    }
+    const uint32_t wantVt = display->fVrr.onIdleTimeout(nowNs);
+    if (display->fVrr.state != goprefresh::VrrState::IdleMin) {
+        display->armVrrIdleTimer(250u);
+        return;
+    }
+    if (!display->dispatchVrrVtotal(wantVt, nowNs)) {
+        display->fVrr.enterCeiling();
+        display->armVrrIdleTimer(500u);
+        return;
+    }
+    if (__atomic_load_n(&display->fActiveVtotal, __ATOMIC_ACQUIRE) != wantVt) {
+        display->armVrrIdleTimer(40u);
+        return;
+    }
+    if (!display->vsyncClientsWanted() && !display->fPipe.refreshLeft &&
+        !__atomic_load_n(&display->fUnfinished, __ATOMIC_ACQUIRE))
+        display->dpuVsyncDisable();
+}
+
+void NativeGopDisplay::boostAction(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *display = static_cast<NativeGopDisplay *>(owner);
+    if (!display->fMultiMode || display->fModeSwitching || (display->fPowerPublished && !display->fPowerPublishedOn))
+        return;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t untilNs = __atomic_load_n(&display->fTouchBoostUntilNs, __ATOMIC_ACQUIRE);
+    const uint32_t wantVt = display->fVrr.onTouchBoost(nowNs, untilNs);
+    display->dispatchVrrVtotal(wantVt, nowNs);
+    const bool latched = __atomic_load_n(&display->fActiveVtotal, __ATOMIC_ACQUIRE) == wantVt;
+    display->armVrrIdleTimer(latched ? 2000u : 40u);
+}
+
+IOReturn NativeGopDisplay::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+    if (name && fInputBoostSymbol && name->isEqualTo(fInputBoostSymbol)) {
+        if (fMultiMode && (!fPowerPublished || fPowerPublishedOn) && !fModeSwitching) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            __atomic_store_n(&fTouchBoostUntilNs, nowNs + goprefresh::kVrrTouchHoldNs, __ATOMIC_RELEASE);
+            const uint32_t ceilVt = __atomic_load_n(&fCeilingVtotal, __ATOMIC_ACQUIRE);
+            if (ceilVt) {
+                dispatchVrrVtotal(ceilVt, nowNs);
+                dpuVsyncActivity();
+            }
+            if (fBoostEvent)
+                fBoostEvent->interruptOccurred(nullptr, nullptr, 0);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOMobileFramebufferLegacy::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
 bool NativeGopDisplay::vsyncClientsWanted() const
@@ -1527,15 +1781,25 @@ bool NativeGopDisplay::vsyncClientsWanted() const
 #endif
 }
 
+uint64_t NativeGopDisplay::nominalPeriodAbs() const
+{
+    const uint64_t periodNs = __atomic_load_n(&fActualPeriodNs, __ATOMIC_ACQUIRE);
+    uint64_t nominal = 0;
+    if (periodNs) {
+        nanoseconds_to_absolutetime(periodNs, &nominal);
+        return nominal;
+    }
+    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &nominal);
+    return nominal;
+}
+
 uint64_t NativeGopDisplay::effectivePeriodAbs() const
 {
     const uint64_t calibrated = __atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_ACQUIRE);
     if (calibrated)
         return calibrated;
-    const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
-    uint64_t nominal = 0;
-    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &nominal);
-    return nominal;
+    return nominalPeriodAbs();
 }
 
 void NativeGopDisplay::dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs)
@@ -1619,6 +1883,15 @@ void NativeGopDisplay::ensureDpuVsync()
             GOPLOG("hardware vsync subscribed via Sm8750Dpu (irqLive %u)\n", req.irqLive);
         }
         fHwVsyncLive = req.irqLive != 0;
+        if (req.vtotal)
+            __atomic_store_n(&fActiveVtotal, req.vtotal, __ATOMIC_RELEASE);
+        if (req.periodNs) {
+            const uint64_t prevNs = __atomic_exchange_n(&fActualPeriodNs, req.periodNs, __ATOMIC_ACQ_REL);
+            if (prevNs != req.periodNs) {
+                __atomic_add_fetch(&fPeriodEpoch, 1u, __ATOMIC_ACQ_REL);
+                __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+            }
+        }
         if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
             __atomic_store_n(&fVsyncSeq, req.seq, __ATOMIC_RELEASE);
@@ -1656,9 +1929,18 @@ void NativeGopDisplay::dpuVsyncDisable()
     dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr);
 }
 
-void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
+void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq, uint64_t periodNs, uint32_t vtotal)
 {
     auto *self = static_cast<NativeGopDisplay *>(context);
+    if (vtotal)
+        __atomic_store_n(&self->fActiveVtotal, vtotal, __ATOMIC_RELEASE);
+    if (periodNs) {
+        const uint64_t prevPeriodNs = __atomic_exchange_n(&self->fActualPeriodNs, periodNs, __ATOMIC_ACQ_REL);
+        if (prevPeriodNs != periodNs) {
+            __atomic_add_fetch(&self->fPeriodEpoch, 1u, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&self->fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+        }
+    }
     const uint64_t prev = __atomic_load_n(&self->fVsyncAbs, __ATOMIC_RELAXED);
     uint32_t deltaUs = 0;
     if (prev && tsAbs > prev) {
@@ -1677,11 +1959,16 @@ void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t 
 void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
+    const uint32_t epoch = __atomic_load_n(&display->fPeriodEpoch, __ATOMIC_ACQUIRE);
+    if (epoch != display->fSeenPeriodEpoch) {
+        display->fSeenPeriodEpoch = epoch;
+        display->fPeriodTracker.reset();
+        __atomic_store_n(&display->fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+        display->fLastVsyncNotifyAbs = 0;
+    }
     const uint64_t edgeAbs = __atomic_load_n(&display->fVsyncAbs, __ATOMIC_ACQUIRE);
     const uint64_t edgeSeq = __atomic_load_n(&display->fVsyncSeq, __ATOMIC_ACQUIRE);
-    const uint32_t hz = __atomic_load_n(&display->fRefreshHz, __ATOMIC_ACQUIRE);
-    uint64_t nominalAbs = 0;
-    nanoseconds_to_absolutetime(1000000000ULL / (hz ? hz : 60u), &nominalAbs);
+    const uint64_t nominalAbs = display->nominalPeriodAbs();
     if (edgeAbs && display->fPeriodTracker.record(edgeAbs, nominalAbs))
         __atomic_store_n(&display->fCalibratedPeriodAbs, display->fPeriodTracker.periodAbs, __ATOMIC_RELEASE);
     display->dispatchVsyncNotify(edgeAbs, display->effectivePeriodAbs());
@@ -1933,6 +2220,7 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
 IOReturn NativeGopDisplay::do_power_state_change_gated()
 {
     bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
+    bool publishOn = on;
     if (fDpuPanel) {
         if (!on) {
             publishDisplayPower(false);
@@ -1944,7 +2232,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         fPanelAPI = at<uint32_t>(this, kAPIPowerState);
         if (fPanelPower.request(on))
             IOLockWakeup(fCopyLock, &fSlot, true);
-        const bool publishOn = on && fPanelPower.canPresent();
+        publishOn = on && fPanelPower.canPresent();
         IOLockUnlock(fCopyLock);
         if (publishOn) {
             publishDisplayPower(true);
@@ -1964,10 +2252,22 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     if (!on)
         wakeSwapWaiters();
     if (!on) {
+        if (fVrrIdleTimer)
+            fVrrIdleTimer->cancelTimeout();
         dpuVsyncDisable();
         fPeriodTracker.reset();
         __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
         fLastVsyncNotifyAbs = 0;
+    } else if (fMultiMode) {
+        const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
+        configureVrrForMode(hz);
+        const uint32_t ceilVt = __atomic_load_n(&fCeilingVtotal, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&fActiveVtotal, 0u, __ATOMIC_RELEASE);
+        if (!(fDpuPanel && !publishOn) && ceilVt) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            dispatchVrrVtotal(ceilVt, nowNs);
+        }
     }
     // With sm8750-dpu-panel=1 the copy worker hands transitions to Sm8750Dpu synchronously (setPanelPower); without it,
     // Sm8750Dpu tracks display power and replays Night Shift from publishDisplayPower() via Sm8750DisplayFollow.
@@ -2253,6 +2553,27 @@ void NativeGopDisplay::program_hardware_gated()
         }
         fSecondFrames++;
     }
+    if (fMultiMode && fDisplayOn && !fModeSwitching && (change.base || (layers.mask & 2u))) {
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const uint64_t boostUntil = __atomic_load_n(&fTouchBoostUntilNs, __ATOMIC_ACQUIRE);
+        if (boostUntil > nowNs)
+            fVrr.onTouchBoost(nowNs, boostUntil);
+        uint32_t wantVt = fVrr.targetVtotal;
+        if (change.base) {
+            uint64_t requestedCont = 0, requestedNs = 0;
+            memcpy(&requestedCont, reinterpret_cast<const uint8_t *>(swap) + kSwapInfoA, sizeof(requestedCont));
+            if (requestedCont)
+                absolutetime_to_nanoseconds(requestedCont, &requestedNs);
+            wantVt = fVrr.onBaseSwap(nowNs, requestedNs, __atomic_load_n(&fActualPeriodNs, __ATOMIC_ACQUIRE),
+                                     __atomic_load_n(&fActiveVtotal, __ATOMIC_ACQUIRE));
+        } else {
+            wantVt = fVrr.onCursorSwap(nowNs);
+        }
+        if (!dispatchVrrVtotal(wantVt, nowNs) && fVrr.state != goprefresh::VrrState::ActiveCeiling)
+            fVrr.enterCeiling();
+        armVrrIdleTimer(2000u);
+    }
     // The job and the completion rule in one step under the lock: the copy thread cannot take a job that reads a surface this swap
     // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
     retainJob(job);
@@ -2398,6 +2719,17 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         display->publishDisplayPower(true);
         if (display->fBacklightCallout)
             display->backlightCallout(true);
+        if (display->fMultiMode && display->fDisplayOn && !display->fModeSwitching) {
+            const uint32_t hz = __atomic_load_n(&display->fRefreshHz, __ATOMIC_ACQUIRE);
+            display->configureVrrForMode(hz);
+            const uint32_t ceilVt = __atomic_load_n(&display->fCeilingVtotal, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&display->fActiveVtotal, 0u, __ATOMIC_RELEASE);
+            if (ceilVt) {
+                uint64_t nowNs = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+                display->dispatchVrrVtotal(ceilVt, nowNs);
+            }
+        }
     }
     if (display->completeInFlight() || wake)
         display->swap_begin_gated();
@@ -3872,18 +4204,28 @@ bool NativeGopDisplay::createDisplayAttributes()
     return true;
 }
 
-// IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 slot 423): the family's own fills 1/60 s whatever the mode; this one
-// fills fRefreshHz's period as both minimum and maximum (the rate is fixed) and returns 1, which its callers test as true.
+// IOMobileFramebufferLegacy::get_timing_attributes_gated (27.3 slot 423): exposes the panel's active VRR range
+// [kVrrMinHz, fRefreshHz] with 1-line step when fixed == false (fixed == true returns fixedAttributes).
 IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *attributes, bool fixed) const
 {
     const uint32_t hz = __atomic_load_n(&fRefreshHz, __ATOMIC_ACQUIRE);
     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
-    if (!words || !goprefresh::fixedAttributes(hz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
-                                               words))
+    auto nsToAbs = [](uint64_t ns) {
+        uint64_t abs = 0;
+        nanoseconds_to_absolutetime(ns, &abs);
+        return abs;
+    };
+    const bool ok = words && ((fixed || !fMultiMode)
+                                  ? goprefresh::fixedAttributes(hz, nsToAbs, words)
+                                  : goprefresh::rangeAttributes(goprefresh::kVrrMinHz, hz, panelLineNs(hz), nsToAbs, words));
+    if (!ok)
         return 0;
-    if (++fTimingAttributeCalls <= 3)
-        GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, hz,
-               static_cast<unsigned long long>(words[goprefresh::kMinFixed]));
+    if (++fTimingAttributeCalls <= 4)
+        GOPLOG("get_timing_attributes_gated(fixed %d): %u..%u Hz, min %#llx max %#llx step %#llx\n", fixed,
+               (fixed || !fMultiMode) ? hz : goprefresh::kVrrMinHz, hz,
+               static_cast<unsigned long long>(words[goprefresh::kMinFixed]),
+               static_cast<unsigned long long>(words[goprefresh::kMaxFixed]),
+               static_cast<unsigned long long>(words[goprefresh::kStepFixed]));
     return 1;
 }
 
@@ -3927,6 +4269,8 @@ IOReturn NativeGopDisplay::beginModeGated(ModeBeginArgs *args)
     if (dpu)
         dpu->retain();
     args->dpu = dpu;
+    if (fVrrIdleTimer)
+        fVrrIdleTimer->cancelTimeout();
     fModeSwitching = true;
     args->proceed = true;
     return kIOReturnSuccess;
@@ -3955,22 +4299,34 @@ IOReturn NativeGopDisplay::finishModeGated(const ModeFinishArgs *args)
             if (!setProperty("DPTimingModeId", matchedTimingID, 32))
                 ret = kIOReturnNoResources;
             iomfbSetDisplayRefreshProperties(this);
+            configureVrrForMode(args->activeHz);
             fPeriodTracker.reset();
             __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
             fLastVsyncNotifyAbs = 0;
             if (fVBL && fVBLDue) {
                 fVBL->cancelTimeout();
-                uint64_t period = 0;
-                nanoseconds_to_absolutetime(goprefresh::periodNs(args->activeHz), &period);
+                const uint64_t period = nominalPeriodAbs();
                 fVBLDue = goprefresh::modeDeadline(fVBLDue, mach_absolute_time(), period);
                 if (fVBLDue)
                     fVBL->wakeAtTime(fVBLDue);
             }
         }
+        if (args->activeVtotal)
+            __atomic_store_n(&fActiveVtotal, args->activeVtotal, __ATOMIC_RELEASE);
+        if (args->activePeriodNs) {
+            const uint64_t prevNs = __atomic_exchange_n(&fActualPeriodNs, args->activePeriodNs, __ATOMIC_ACQ_REL);
+            if (prevNs != args->activePeriodNs) {
+                __atomic_add_fetch(&fPeriodEpoch, 1u, __ATOMIC_ACQ_REL);
+                __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
+            }
+        }
+        resetVrrRequests();
     } else if (fModeClosing) {
         ret = kIOReturnOffline;
     }
     fModeSwitching = false;
+    if (!fModeClosing && fMultiMode && fDisplayOn)
+        armVrrIdleTimer(2000u);
     if (fModeGate)
         fModeGate->commandWakeup(&fModeSwitching, false);
     return ret;
@@ -4009,7 +4365,7 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
         begin.dpu->release();
 
     const bool ok = dpuRet == kIOReturnSuccess && req.activeHz == begin.sel.hz;
-    ModeFinishArgs fin{req.activeHz};
+    ModeFinishArgs fin{req.activeHz, req.activeVtotal, req.activePeriodNs};
     const IOReturn finishRet = wl->runAction(finishModeAction, this, &fin);
     if (!ok) {
         GOPLOG("mode switch to %u Hz (timing %u) refused (%#x, active %u Hz, measured %llu mHz)\n",

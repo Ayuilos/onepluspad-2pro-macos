@@ -269,9 +269,10 @@ Rate measureRate(Io &io, uint32_t ms, const Poll &poll = {})
 {
   Rate r;
   Frames a, b;
-  if (!waitFrameEdge(io, 40000, &a, poll)) return r;
+  // Wait up to 84 ms (Linux dpu_encoder_phys.h KICKOFF_TIMEOUT_MS) so VRR rates down to 24 Hz (41.7 ms) never time out.
+  if (!waitFrameEdge(io, 84000, &a, poll)) return r;
   if (ms > 4) io.sleepMs(ms - 4);
-  if (!waitFrameEdge(io, 40000, &b, poll)) return r;
+  if (!waitFrameEdge(io, 84000, &b, poll)) return r;
   r.frames[0] = b.f[0] - a.f[0];
   r.frames[1] = b.f[1] - a.f[1];
   r.us = b.us - a.us;
@@ -367,7 +368,9 @@ CounterInit initCounters(Io &io, LivePath &p)
     result.firstLine[i] = result.lastLine[i] = io.rd(intfReg(i + 1, kIntfLineCount));
   }
   result.sampled = true;
-  while (io.nowUs() - first.us < 50000) {   // enough for at least two frame edges at 60 Hz
+  // Two frame edges at >= 60 Hz fit in 50 ms; stretched VRR frames (down to 24 Hz, 41.7 ms/frame) need up to 120 ms.
+  const uint32_t windowUs = p.link[0].vtotal > 5000u ? 120000u : 50000u;
+  while (io.nowUs() - first.us < windowUs) {
     io.sleepMs(1);
     const Frames now = readFrames(io);
     bool linesInRange = true;

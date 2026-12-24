@@ -19,8 +19,9 @@ constexpr uint64_t kGccDispPage = 0x00127000ull, kDispccPage = 0x0af08000ull, kI
 constexpr uint32_t kGccDispPageSize = 0x1000u, kDispccPageSize = 0x2000u, kIntfPageSize = 0x2000u;
 constexpr uint32_t kGccDispAhbOff = 0x004u, kDispccMdpOff = 0x010u, kDispccAhbOff = 0x0b0u, kDispccGdscOff = 0x1000u;
 constexpr uint32_t kIntfStride = 0x1000u, kIntfTe = 0x000u, kIntfCountEn = 0x0a8u, kIntfFrames = 0x0acu, kIntfStatus = 0x26cu;
-// Software confirmation windows (> 1 frame at 90/120 Hz) for Linux drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c enable_timing(0/1).
-constexpr uint32_t kPollMaxMs = 40u, kConfirmWindowUs = 12000u;
+// Linux drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h KICKOFF_TIMEOUT_MS (84 ms) and > 1 frame at the 30 Hz VRR floor
+// (DpuHw.h kModes / GopRefresh.h kVrrMinHz = 30 Hz -> 33.3 ms/frame) for dpu_encoder_phys_vid.c enable_timing(0/1).
+constexpr uint32_t kPollMaxMs = 84u, kConfirmWindowUs = 36000u;
 
 struct DisplayPolicy { bool internalKnown = false, internalOff = false, externalActive = false, panelAlreadyStopped = false; };
 enum class PolicyAction : uint8_t { KeepRunning = 0, AlreadyStopped = 1, StopEngines = 2 };

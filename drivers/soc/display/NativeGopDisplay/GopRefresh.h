@@ -40,6 +40,371 @@ template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint
     return true;
 }
 
+// Refresh range [minHz, maxHz] with stepNs granularity (1 horizontal line period of the active mode family, or 0).
+// Minimum interval corresponds to maxHz; maximum interval corresponds to minHz (IOMFB::RefreshTimingAttributes).
+template <class NsToAbs>
+bool rangeAttributes(uint32_t minHz, uint32_t maxHz, uint64_t stepNs, NsToAbs nsToAbs, uint64_t words[kWords])
+{
+    if (minHz < 24 || maxHz < minHz || maxHz > 240)
+        return false;
+    words[kMinFixed] = periodFixed(maxHz);
+    words[kMinAbs] = nsToAbs(periodNs(maxHz));
+    words[kMaxFixed] = periodFixed(minHz);
+    words[kMaxAbs] = nsToAbs(periodNs(minHz));
+    words[kStepFixed] = stepNs ? ((stepNs << 32) / 1000000000ull) : 0;
+    words[kStepAbs] = stepNs ? nsToAbs(stepNs) : 0;
+    return true;
+}
+
+// Content-driven variable refresh rate policy (issue #498 step 3, design issue #545 §3, DpuHw.h kModes).
+constexpr uint32_t kVrrMinHz = 30u;
+constexpr uint64_t kVrrIdleTimeoutNs = 2000000000ull;           // #498: static desktop drops to range floor after 2 s
+constexpr uint64_t kVrrTouchHoldNs = 10ull * periodNs(25u);     // 400 ms ceiling hold across touch/cursor interaction
+// Derived from GopRefresh.h periodNs(24u): 250 ms = 6 frames at 24 fps floor (wakes on frame 2, ignores 1/min ticks).
+constexpr uint64_t kVrrIsolatedWakeWindowNs = 6ull * periodNs(24u);
+constexpr unsigned kVrrCadenceWindow = 8u;
+
+constexpr uint32_t vtotalForRate(uint32_t ceilingHz, uint32_t baseVtotal, uint32_t targetHz,
+                                 uint32_t minHz = kVrrMinHz, bool allowOddVtotal = true)
+{
+    if (!ceilingHz || !baseVtotal || !targetHz || targetHz >= ceilingHz)
+        return baseVtotal;
+    const uint64_t linesPerSec = uint64_t(baseVtotal) * ceilingHz;
+    for (uint32_t mult = 1u;; ++mult) {
+        const uint64_t hz = uint64_t(targetHz) * mult;
+        if (hz >= ceilingHz)
+            break;
+        if (hz < minHz)
+            continue;
+        if (linesPerSec % hz != 0)
+            continue;
+        const uint64_t vt = linesPerSec / hz;
+        if (!allowOddVtotal && (vt & 1ull) != 0)
+            continue;
+        if (vt >= baseVtotal && vt <= 0x10000ull)
+            return static_cast<uint32_t>(vt);
+    }
+    return baseVtotal;
+}
+
+enum class VrrState : uint8_t { ActiveCeiling = 0, VideoLocked = 1, IdleMin = 2 };
+
+enum class VtotalDispatch : uint8_t { Noop = 0, Enqueue = 1, QueryThenDecide = 2 };
+
+// Reconciles asynchronous VFP transitions with Sm8750Dpu's ticket counter so failed or dropped async requests
+// (e.g. during transient panel pause or latch refusal) never wedge the display at a stale refresh rate.
+struct VtotalRequestTracker {
+    uint32_t inFlightVtotal = 0u;
+    uint64_t inFlightTicket = 0ull;
+    uint64_t inFlightSentNs = 0ull;
+
+    // Derived from GopRefresh.h periodNs(60u) (one 60 Hz frame, ~16.67 ms) and Linux
+    // drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h KICKOFF_TIMEOUT_MS (84 ms < periodNs(10u) = 100 ms).
+    static constexpr uint64_t kRecheckAfterNs = periodNs(60u);
+    static constexpr uint64_t kStaleTimeoutNs = periodNs(10u);
+
+    constexpr void reset()
+    {
+        inFlightVtotal = 0u;
+        inFlightTicket = 0ull;
+        inFlightSentNs = 0ull;
+    }
+
+    constexpr void observeActive(uint32_t hwActiveVt)
+    {
+        if (hwActiveVt && inFlightTicket && hwActiveVt == inFlightVtotal)
+            reset();
+    }
+
+    constexpr void reconcileQuery(uint32_t hwActiveVt, uint64_t doneSeq)
+    {
+        if (inFlightTicket && int64_t(doneSeq - inFlightTicket) >= 0)
+            reset();
+        else
+            observeActive(hwActiveVt);
+    }
+
+    constexpr void recordEnqueued(uint32_t vt, uint64_t ticket, uint64_t nowNs)
+    {
+        if (ticket) {
+            inFlightVtotal = vt;
+            inFlightTicket = ticket;
+            inFlightSentNs = nowNs;
+        } else {
+            reset();
+        }
+    }
+
+    constexpr VtotalDispatch evaluate(uint32_t wantVt, uint32_t hwActiveVt, uint64_t nowNs)
+    {
+        if (!wantVt)
+            return VtotalDispatch::Noop;
+        observeActive(hwActiveVt);
+        if (!inFlightTicket)
+            return wantVt != hwActiveVt ? VtotalDispatch::Enqueue : VtotalDispatch::Noop;
+        if (wantVt != inFlightVtotal)
+            return VtotalDispatch::Enqueue;
+        if (nowNs >= inFlightSentNs && nowNs - inFlightSentNs < kRecheckAfterNs)
+            return VtotalDispatch::Noop;
+        if (nowNs >= inFlightSentNs && nowNs - inFlightSentNs >= kStaleTimeoutNs) {
+            reset();
+            return wantVt != hwActiveVt ? VtotalDispatch::Enqueue : VtotalDispatch::Noop;
+        }
+        return VtotalDispatch::QueryThenDecide;
+    }
+};
+
+struct VrrController {
+    uint32_t ceilingHz = 120u;
+    uint32_t minHz = kVrrMinHz;
+    uint32_t baseVtotal = 2658u;
+    uint32_t minVtotal = 10632u;
+    bool allowOddVtotal = true;
+
+    VrrState state = VrrState::ActiveCeiling;
+    uint32_t targetVtotal = 2658u;
+    uint32_t lockedFps = 0u;
+    uint64_t lockedIdealNs = 0ull;
+    bool lockedTimed = false;
+
+    uint64_t lastAnySwapNs = 0ull;
+    uint64_t prevBaseSwapNs = 0ull;
+    uint64_t prevRequestedNs = 0ull;
+    uint64_t lastTimedSwapWallNs = 0ull;
+    uint64_t touchBoostUntilNs = 0ull;
+    uint64_t cursorBoostUntilNs = 0ull;
+
+    uint64_t intervals[kVrrCadenceWindow] = {};
+    unsigned sampleCount = 0u;
+    unsigned sampleHead = 0u;
+    uint64_t outlierDtNs = 0ull;
+    unsigned outlierCount = 0u;
+    uint8_t untimedStreak = 0u;
+
+    static constexpr unsigned kVrrUnlockOutliers = 4u;
+    static constexpr uint8_t kVrrMaxUntimedStraysLocked = 8u;
+    static constexpr uint8_t kVrrMaxUntimedStraysLocking = 4u;
+    // Derived from GopRefresh.h periodNs(4u): 250 ms gap resets stale requested-time delta and exits VideoLocked.
+    static constexpr uint64_t kVrrMaxVideoGapNs = periodNs(4u);
+
+    static constexpr uint64_t absDiff(uint64_t a, uint64_t b) { return a >= b ? (a - b) : (b - a); }
+
+    constexpr void clearCadence()
+    {
+        sampleCount = 0u;
+        sampleHead = 0u;
+        outlierDtNs = 0ull;
+        outlierCount = 0u;
+        untimedStreak = 0u;
+    }
+
+    constexpr void configure(uint32_t newCeilingHz, uint32_t newBaseVtotal, uint32_t newMinHz = kVrrMinHz,
+                             bool oddVtotalOk = true)
+    {
+        ceilingHz = newCeilingHz ? newCeilingHz : 60u;
+        minHz = (newMinHz >= 24u && newMinHz <= ceilingHz) ? newMinHz : ceilingHz;
+        baseVtotal = newBaseVtotal ? newBaseVtotal : 2480u;
+        allowOddVtotal = oddVtotalOk;
+        minVtotal = vtotalForRate(ceilingHz, baseVtotal, minHz, minHz, allowOddVtotal);
+        state = VrrState::ActiveCeiling;
+        targetVtotal = baseVtotal;
+        lockedFps = 0u;
+        lockedIdealNs = 0ull;
+        lockedTimed = false;
+        lastAnySwapNs = 0ull;
+        prevBaseSwapNs = 0ull;
+        prevRequestedNs = 0ull;
+        lastTimedSwapWallNs = 0ull;
+        touchBoostUntilNs = 0ull;
+        cursorBoostUntilNs = 0ull;
+        clearCadence();
+    }
+
+    constexpr uint32_t enterCeiling()
+    {
+        state = VrrState::ActiveCeiling;
+        targetVtotal = baseVtotal;
+        lockedFps = 0u;
+        lockedIdealNs = 0ull;
+        lockedTimed = false;
+        clearCadence();
+        return targetVtotal;
+    }
+
+    constexpr uint32_t onTouchBoost(uint64_t nowNs, uint64_t untilNs = 0ull)
+    {
+        const uint64_t hold = untilNs > nowNs ? untilNs : (nowNs + kVrrTouchHoldNs);
+        if (hold > touchBoostUntilNs)
+            touchBoostUntilNs = hold;
+        if (nowNs > lastAnySwapNs)
+            lastAnySwapNs = nowNs;
+        return enterCeiling();
+    }
+
+    constexpr uint32_t onCursorSwap(uint64_t nowNs)
+    {
+        lastAnySwapNs = nowNs;
+        const uint64_t hold = nowNs + kVrrTouchHoldNs;
+        if (hold > cursorBoostUntilNs)
+            cursorBoostUntilNs = hold;
+        return enterCeiling();
+    }
+
+    constexpr void pushInterval(uint64_t dtNs)
+    {
+        intervals[sampleHead] = dtNs;
+        sampleHead = (sampleHead + 1u) % kVrrCadenceWindow;
+        if (sampleCount < kVrrCadenceWindow)
+            ++sampleCount;
+    }
+
+    constexpr bool matchWindow(uint64_t idealNs, uint64_t meanTolNs, uint64_t activeScanPeriodNs) const
+    {
+        if (sampleCount < kVrrCadenceWindow)
+            return false;
+        const uint64_t pulldown = activeScanPeriodNs < idealNs ? activeScanPeriodNs : 0ull;
+        const uint64_t sampleTol = pulldown + 3000000ull;
+        uint64_t sum = 0ull;
+        for (unsigned i = 0u; i < kVrrCadenceWindow; ++i) {
+            const uint64_t dt = intervals[i];
+            if (dt < 10000000ull || absDiff(dt, idealNs) > sampleTol)
+                return false;
+            sum += dt;
+        }
+        const uint64_t mean = (sum + kVrrCadenceWindow / 2u) / kVrrCadenceWindow;
+        return absDiff(mean, idealNs) <= meanTolNs;
+    }
+
+    constexpr uint32_t onBaseSwap(uint64_t nowNs, uint64_t requestedNs, uint64_t activeScanPeriodNs,
+                                  uint32_t hwActiveVtotal = 0u)
+    {
+        const uint64_t dtWall = (prevBaseSwapNs && nowNs > prevBaseSwapNs) ? (nowNs - prevBaseSwapNs) : 0ull;
+        const uint64_t dtTimedWall =
+            (lastTimedSwapWallNs && nowNs > lastTimedSwapWallNs) ? (nowNs - lastTimedSwapWallNs) : 0ull;
+        if (lastTimedSwapWallNs && dtTimedWall > kVrrMaxVideoGapNs) {
+            prevRequestedNs = 0ull;
+            lastTimedSwapWallNs = 0ull;
+        }
+        const uint64_t dtReq = (requestedNs && prevRequestedNs && requestedNs > prevRequestedNs)
+                                   ? (requestedNs - prevRequestedNs)
+                                   : 0ull;
+        prevBaseSwapNs = nowNs;
+        if (requestedNs) {
+            lastTimedSwapWallNs = nowNs;
+            untimedStreak = 0u;
+            if (!prevRequestedNs || requestedNs > prevRequestedNs ||
+                prevRequestedNs - requestedNs > kVrrMaxVideoGapNs)
+                prevRequestedNs = requestedNs;
+        }
+        lastAnySwapNs = nowNs;
+
+        const bool boosted = nowNs < touchBoostUntilNs || nowNs < cursorBoostUntilNs;
+        if (state == VrrState::IdleMin) {
+            if (boosted)
+                return enterCeiling();
+            // Absorb isolated single swaps (e.g. once-per-minute menu-bar clock ticks) while static at minHz.
+            if (!dtWall || dtWall > kVrrIsolatedWakeWindowNs)
+                return targetVtotal;
+            return enterCeiling();
+        }
+
+        const bool useTimed = (dtReq >= 2000000ull && dtReq <= 100000000ull && dtTimedWall <= 120000000ull);
+        const uint64_t dtNs = useTimed ? dtReq : dtWall;
+
+        if (state == VrrState::VideoLocked) {
+            if (boosted)
+                return enterCeiling();
+            if (lockedTimed && !requestedNs) {
+                if (!lastTimedSwapWallNs || ++untimedStreak >= kVrrMaxUntimedStraysLocked)
+                    return enterCeiling();
+                return targetVtotal;
+            }
+            const uint64_t checkDt = lockedTimed ? dtReq : dtNs;
+            if (!checkDt || checkDt > kVrrMaxVideoGapNs)
+                return enterCeiling();
+            if (absDiff(checkDt, lockedIdealNs) <= 6000000ull) {
+                outlierCount = 0u;
+                outlierDtNs = 0ull;
+                return targetVtotal;
+            }
+            // One late frame (> lockedIdealNs + 6 ms) + immediate catch-up frame whose pair sum matches 2 * lockedIdealNs.
+            if (outlierCount == 1u && outlierDtNs > lockedIdealNs + 6000000ull &&
+                absDiff(outlierDtNs + checkDt, 2ull * lockedIdealNs) <= 6000000ull) {
+                outlierCount = 0u;
+                outlierDtNs = 0ull;
+                return targetVtotal;
+            }
+            ++outlierCount;
+            outlierDtNs = checkDt;
+            if (outlierCount >= kVrrUnlockOutliers)
+                return enterCeiling();
+            return targetVtotal;
+        }
+
+        // ActiveCeiling
+        if (boosted) {
+            clearCadence();
+            return targetVtotal;
+        }
+        if (!requestedNs && prevRequestedNs && lastTimedSwapWallNs) {
+            if (++untimedStreak < kVrrMaxUntimedStraysLocking)
+                return targetVtotal;
+            prevRequestedNs = 0ull;
+            lastTimedSwapWallNs = 0ull;
+            clearCadence();
+        }
+        // Do not accumulate cadence intervals until the hardware panel has actually latched baseVtotal:
+        // while still stretched (e.g. 30 Hz), WindowServer VSYNC-throttles 60+ fps content to the stretched rate.
+        if (hwActiveVtotal && hwActiveVtotal != baseVtotal) {
+            clearCadence();
+            return targetVtotal;
+        }
+        if (!dtNs || dtNs > 100000000ull) {
+            clearCadence();
+            return targetVtotal;
+        }
+        pushInterval(dtNs);
+        if (sampleCount < kVrrCadenceWindow)
+            return targetVtotal;
+
+        struct Candidate { uint32_t fps; uint64_t idealNs; uint64_t meanTolNs; };
+        constexpr Candidate kCandidates[3] = {
+            {60u, 16666667ull, 1000000ull},
+            {30u, 33333333ull, 1600000ull},
+            {24u, 41666667ull, 2000000ull},
+        };
+        for (const Candidate &c : kCandidates) {
+            if (matchWindow(c.idealNs, c.meanTolNs, activeScanPeriodNs)) {
+                const uint32_t vt = vtotalForRate(ceilingHz, baseVtotal, c.fps, minHz, allowOddVtotal);
+                state = VrrState::VideoLocked;
+                targetVtotal = vt;
+                lockedFps = c.fps;
+                lockedIdealNs = c.idealNs;
+                lockedTimed = (prevRequestedNs != 0ull && lastTimedSwapWallNs != 0ull);
+                outlierCount = 0u;
+                outlierDtNs = 0ull;
+                untimedStreak = 0u;
+                return targetVtotal;
+            }
+        }
+        return targetVtotal;
+    }
+
+    constexpr uint32_t onIdleTimeout(uint64_t nowNs)
+    {
+        if (nowNs < touchBoostUntilNs || nowNs < cursorBoostUntilNs)
+            return targetVtotal;
+        if (lastAnySwapNs && (nowNs < lastAnySwapNs || nowNs - lastAnySwapNs < kVrrIdleTimeoutNs))
+            return targetVtotal;
+        state = VrrState::IdleMin;
+        targetVtotal = minVtotal;
+        lockedFps = 0u;
+        lockedIdealNs = 0ull;
+        clearCadence();
+        return targetVtotal;
+    }
+};
+
 // The VBL tick's next absolute deadline. due: the current one (0: none armed), now, period (all mach absolute time).
 //   - none armed: one period from now;
 //   - one still ahead (a swap submitted mid-period calls swap_begin_gated, which re-arms): kept, the phase does not move;

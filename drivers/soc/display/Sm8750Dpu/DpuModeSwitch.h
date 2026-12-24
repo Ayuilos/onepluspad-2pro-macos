@@ -79,6 +79,22 @@ constexpr uint32_t lineNsFor(uint32_t htotal)
   return htotal ? uint32_t((uint64_t(htotal) * 1000000000ull + kPanelPclkHz / 2) / kPanelPclkHz) : 0;
 }
 
+constexpr uint64_t framePeriodNs(uint32_t htotal, uint32_t vtotal)
+{
+  return (htotal && vtotal) ? ((uint64_t(htotal) * uint64_t(vtotal) * 1000000000ull + kPanelPclkHz / 2) / kPanelPclkHz) : 0ull;
+}
+
+constexpr uint32_t scanHzRounded(uint32_t htotal, uint32_t vtotal)
+{
+  if (!htotal || !vtotal) return 0u;
+  const uint64_t denom = uint64_t(htotal) * uint64_t(vtotal);
+  const uint64_t hz = (kPanelPclkHz + denom / 2) / denom;
+  return hz ? uint32_t(hz) : 1u;
+}
+
+// Minimum supported VRR scanout rate for VFP stretching (24 Hz allows Gate 0 probing; NativeGopDisplay clamps runtime to 30 Hz).
+constexpr uint32_t kMinVrrHz = 24u;
+
 struct Mm0Vote {
   bool ok = false;
   uint64_t abKbps = 0, ibKbps = 0;
@@ -277,7 +293,9 @@ struct SavedTiming {
   cold::IntfWords intf[2] = {};
   uint32_t config[2] = {}, config2[2] = {}, progFetch[2] = {}, progDrStart[2] = {}, hsyncSkew[2] = {};
   uint32_t actVStart[2] = {}, actVEnd[2] = {}, actHctl[2] = {}, actDataHctl[2] = {};
-  unsigned hz = 0;
+  uint32_t htotal = 0, vtotal = 0;
+  unsigned familyHz = 0;   // active horizontal-porch mode family (even when VFP-stretched)
+  unsigned hz = 0;         // exact nominal mode rate (non-zero only when vtotal == base mode vtotal)
 };
 
 constexpr uint32_t wantConfig2(const SavedTiming &prev, unsigned l) { return prev.config2[l] | kIntfConfig2DfpsMask; }
@@ -295,6 +313,33 @@ constexpr bool hasActiveH(const SavedTiming &s, unsigned l)
 constexpr uint32_t wantActDataHctl(const SavedTiming &prev, const cold::IntfWords &intf, unsigned l)
 {
   return (prev.actDataHctl[l] && prev.actDataHctl[l] == prev.intf[l].dataHctl) ? intf.dataHctl : 0u;
+}
+
+inline bool horizontalActiveMatches(const SavedTiming &have, const cold::Image &im, uint32_t *outVtotal = nullptr)
+{
+  const uint32_t htotal = im.timing.htotal;
+  if (!htotal) return false;
+  uint32_t vt = 0;
+  for (unsigned l = 0; l < 2; ++l) {
+    if (have.dsi[l].activeH != im.dsi.activeH || have.dsi[l].activeV != im.dsi.activeV ||
+        have.dsi[l].activeHsync != im.dsi.activeHsync || have.dsi[l].vsyncVpos != im.dsi.vsyncVpos)
+      return false;
+    if ((have.dsi[l].total & 0xffffu) + 1u != htotal) return false;
+    const uint32_t linkVt = (have.dsi[l].total >> 16) + 1u;
+    if (linkVt < im.timing.vtotal || uint64_t(linkVt) * htotal != have.intf[l].vsyncPeriod) return false;
+    if (l == 0) vt = linkVt;
+    else if (linkVt != vt) return false;
+    if (have.intf[l].hsyncCtl != im.intf.hsyncCtl || have.intf[l].vsyncWidth != im.intf.vsyncWidth ||
+        have.intf[l].dispVStart != im.intf.dispVStart || have.intf[l].dispVEnd != im.intf.dispVEnd ||
+        have.intf[l].dispHctl != im.intf.dispHctl || have.intf[l].dataHctl != im.intf.dataHctl)
+      return false;
+    if (hasActiveV(have, l) && (have.actVStart[l] != im.intf.dispVStart || have.actVEnd[l] != im.intf.dispVEnd))
+      return false;
+    if (hasActiveH(have, l) && have.actHctl[l] != im.intf.dispHctl)
+      return false;
+  }
+  if (outVtotal) *outVtotal = vt;
+  return true;
 }
 
 template <class Io>
@@ -325,12 +370,20 @@ SavedTiming readTiming(Io &io)
     s.progDrStart[l] = io.rd(intfReg(i, kIntfProgDrStart));
     s.hsyncSkew[l] = io.rd(intfReg(i, kIntfHsyncSkew));
   }
+  const uint32_t h0 = s.intf[0].hsyncCtl >> 16;
+  if (h0 && s.intf[0].vsyncPeriod % h0 == 0) {
+    s.htotal = h0;
+    s.vtotal = s.intf[0].vsyncPeriod / h0;
+  }
   for (const Mode &m : kModes) {
     cold::Image im{};
     if (!cold::image(m, &im)) continue;
-    if (s.dsi[0].total == im.dsi.total && s.dsi[1].total == im.dsi.total &&
-        s.intf[0].vsyncPeriod == im.intf.vsyncPeriod && s.intf[1].vsyncPeriod == im.intf.vsyncPeriod) {
-      s.hz = m.hz;
+    uint32_t vt = 0;
+    if (horizontalActiveMatches(s, im, &vt)) {
+      s.familyHz = m.hz;
+      s.htotal = im.timing.htotal;
+      s.vtotal = vt;
+      if (vt == im.timing.vtotal) s.hz = m.hz;
       break;
     }
   }
@@ -386,7 +439,10 @@ struct SwitchResult {
   bool ok = false;
   bool alreadyActive = false;
   bool staged = false;
-  unsigned activeHz = 0;      // hardware's confirmed active scanout rate (non-zero if latched, even on post-latch error)
+  unsigned activeHz = 0;      // hardware's confirmed active mode family rate (non-zero if latched/rolled back)
+  uint32_t activeHtotal = 0;  // confirmed hardware htotal (matches activeVtotal)
+  uint32_t activeVtotal = 0;  // confirmed hardware vtotal (preserves VFP-stretched value on rollback)
+  uint64_t activePeriodNs = 0;
   uint64_t measuredMhz = 0;
   // Unlatched sentinel, matching DpuPcc.h Apply::latchUs and DpuPanel.h.
   int32_t latchUs = -1;
@@ -518,13 +574,25 @@ bool stageAndLatch(Io &io, unsigned ctl, uint32_t curVtotal, uint32_t curHtotal,
                    uint32_t newVtotal, uint32_t newHtotal, uint32_t newVfp,
                    const cold::DsiWords dsi[2], const cold::IntfWords intf[2], const uint32_t wantFetch[2],
                    const uint32_t wantDrStart[2], bool *outStaged, int32_t *latchUs, int32_t *fetchLatchUs,
-                   const char **why, StageDiag *diag = nullptr)
+                   const char **why, StageDiag *diag = nullptr,
+                   Frames *outPv1 = nullptr, Frames *outPv2 = nullptr, bool allowVfpStage = false)
 {
   // Unlatched sentinel matching DpuPcc.h Apply::latchUs (single-commit v15 uses no Phase 2 flush).
   if (fetchLatchUs) *fetchLatchUs = -1;
   const uint32_t lo = curHtotal ? prev.intf[0].dispVStart / curHtotal : 0u;
   const uint32_t endLine = curHtotal ? prev.intf[0].dispVEnd / curHtotal : 0u;
-  const uint32_t hi = lo + (endLine >= lo ? (endLine - lo) / 2u : 0u);
+  const uint32_t baseHi = lo + (endLine >= lo ? (endLine - lo) / 2u : 0u);
+  uint32_t hi = baseHi;
+  // For same-htotal VFP stretching with PROG_DYNREF armed, keep >= 1200 lines (>= 3.36 ms at 144 Hz)
+  // before active mdp_vsync so long-VFP wakeups (30 -> 144 Hz) stage in the current frame without waiting.
+  if (allowVfpStage && (prev.config2[0] & kIntfConfig2DfpsMask) == kIntfConfig2DfpsMask &&
+      (prev.config[0] & kIntfConfigProgFetch) && curHtotal) {
+    constexpr uint32_t kStageGuardLines = 1200u;
+    const uint32_t curFetchLine = prev.progFetch[0] / curHtotal;
+    if (curFetchLine > lo + kStageGuardLines && curFetchLine - kStageGuardLines > hi)
+      hi = curFetchLine - kStageGuardLines;
+    if (hi >= curVtotal) hi = curVtotal - 1u;
+  }
   if (!curHtotal || !newHtotal || !newVtotal || newVfp >= newVtotal || lo >= hi || endLine >= curVtotal) {
     *why = "invalid active vertical raster window";
     return false;
@@ -649,10 +717,12 @@ bool stageAndLatch(Io &io, unsigned ctl, uint32_t curVtotal, uint32_t curHtotal,
   const uint64_t pvDeadline = io.nowUs() + kLatchTimeoutUs;
   bool crossedPanelVsync = false;
   uint64_t tPv1 = 0;
+  Frames pv1{};
   while (io.nowUs() <= pvDeadline) {
     if (io.rd(intfReg(1, kIntfFrameCount)) != frameBefore) {
       crossedPanelVsync = true;
-      tPv1 = io.nowUs();
+      pv1 = readFrames(io);
+      tPv1 = pv1.us;
       break;
     }
     io.delayUs(10);
@@ -702,6 +772,8 @@ bool stageAndLatch(Io &io, unsigned ctl, uint32_t curVtotal, uint32_t curHtotal,
     return false;
   }
   sampleUr(0x8u, newHtotal);
+  if (outPv1) *outPv1 = pv1;
+  if (outPv2) *outPv2 = edge;
   return true;
 }
 
@@ -801,6 +873,9 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
     out.config2 = prev.config2[0];
     out.progDrStart = prev.progDrStart[0];
     out.activeHz = target->hz;
+    out.activeHtotal = im.timing.htotal;
+    out.activeVtotal = im.timing.vtotal;
+    out.activePeriodNs = framePeriodNs(im.timing.htotal, im.timing.vtotal);
     if (rateMatchesPeriod(r, im.intf.vsyncPeriod) && !out.underruns) {
       out.ok = true;
       out.alreadyActive = true;
@@ -811,14 +886,16 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
     return out;
   }
 
-  const bool raising = !prev.hz || target->hz > prev.hz;
+  const uint32_t prevBwHz = prev.familyHz ? prev.familyHz : prev.hz;
+  const bool raising = !prevBwHz || target->hz > prevBwHz;
   if (raising && !io.voteModeBandwidth(*target, true)) {
     out.why = "MM0 bandwidth vote failed";
     return out;
   }
+  uint32_t rbBwHz = 0;
   const auto syncBandwidthToActual = [&] {
-    const uint32_t actualHz = out.staged ? out.activeHz : prev.hz;
-    const uint32_t votedHz = raising ? target->hz : prev.hz;
+    const uint32_t actualHz = out.staged ? (rbBwHz ? rbBwHz : out.activeHz) : prevBwHz;
+    const uint32_t votedHz = raising ? target->hz : prevBwHz;
     if (const Mode *stay = findMode(actualHz); stay && stay->hz != votedHz)
       (void)io.voteModeBandwidth(*stay, false);
   };
@@ -837,7 +914,11 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
             io.wrMode(intfReg(l + 1, kIntfProgFetch), wantFetch[l]);
         }
       }
-      out.activeHz = errRb.hz;
+      out.activeHz = errRb.familyHz ? errRb.familyHz : errRb.hz;
+      out.activeHtotal = errRb.htotal;
+      out.activeVtotal = errRb.vtotal;
+      out.activePeriodNs = framePeriodNs(errRb.htotal, errRb.vtotal);
+      rbBwHz = out.activeHz;
       out.config2 = errRb.config2[0];
       out.progDrStart = errRb.progDrStart[0];
       out.latchUnderruns = out.underruns = io.modeUnderruns();
@@ -870,7 +951,11 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
             io.wrMode(intfReg(l + 1, kIntfProgFetch), wantFetch[l]);
         }
       }
-      out.activeHz = errRb.hz;
+      out.activeHz = errRb.familyHz ? errRb.familyHz : errRb.hz;
+      out.activeHtotal = errRb.htotal;
+      out.activeVtotal = errRb.vtotal;
+      out.activePeriodNs = framePeriodNs(errRb.htotal, errRb.vtotal);
+      rbBwHz = out.activeHz;
       out.config2 = errRb.config2[0];
       out.progDrStart = errRb.progDrStart[0];
       out.latchUnderruns = out.underruns = io.modeUnderruns();
@@ -889,10 +974,14 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
   if (out.latchUnderruns && !out.urLine && im.timing.htotal)
     out.urLine = io.rd(intfReg(1, kIntfUnderrunCount)) / im.timing.htotal;
   const SavedTiming rb = readTiming(io);
+  rbBwHz = rb.familyHz ? rb.familyHz : rb.hz;
   out.config2 = rb.config2[0];
   out.progDrStart = rb.progDrStart[0];
   if (!timingMatches(rb, prev, wantDsi, wantIntf, wantFetch, wantDrStart)) {
-    out.activeHz = rb.hz;
+    out.activeHz = rb.familyHz ? rb.familyHz : rb.hz;
+    out.activeHtotal = rb.htotal;
+    out.activeVtotal = rb.vtotal;
+    out.activePeriodNs = framePeriodNs(rb.htotal, rb.vtotal);
     out.underruns = out.latchUnderruns;
     out.why = "timing readback mismatch";
     syncBandwidthToActual();
@@ -900,6 +989,10 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
   }
   // Hardware active registers now match target->hz; report activeHz truthfully even if post-latch verification fails.
   out.activeHz = target->hz;
+  out.activeHtotal = im.timing.htotal;
+  out.activeVtotal = im.timing.vtotal;
+  out.activePeriodNs = framePeriodNs(im.timing.htotal, im.timing.vtotal);
+  rbBwHz = target->hz;
   if (out.latchUnderruns) io.clearModeUnderruns();
   const Rate r = measureRate(io, kVerifyWindowMs);
   out.measuredMhz = r.milliHz;
@@ -917,6 +1010,211 @@ SwitchResult switchMode(Io &io, unsigned targetHz, bool hwGatedAhb = true, uint6
   }
   if (!raising && !io.voteModeBandwidth(*target, false)) {
     out.why = "MM0 bandwidth downgrade vote failed";
+    return out;
+  }
+  out.ok = true;
+  out.why = "ok";
+  return out;
+}
+
+struct FramePeriodResult {
+  bool ok = false;
+  bool alreadyActive = false;
+  bool staged = false;
+  unsigned familyHz = 0;
+  uint32_t htotal = 0, activeVtotal = 0;
+  uint64_t activePeriodNs = 0, measuredMhz = 0;
+  // Unlatched sentinels, matching DpuPcc.h Apply::latchUs and SwitchResult.
+  int32_t latchUs = -1, armLatchUs = -1;
+  uint32_t frmDelta = 0, mdpDelta = 0, urStage = 0, urLine = 0;
+  uint32_t underruns = 0, latchUnderruns = 0;
+  Frames pv2{};
+  const char *why = "not run";
+};
+
+// Same-htotal VFP-only frame-period update within the active mode family (issue #498 step 3, sde_encoder_phys_vid.c).
+// Preserves active line rate and MM0 vote; caller holds flipTransactionLock() with panel awake.
+template <class Io>
+FramePeriodResult switchFramePeriod(Io &io, uint32_t targetVtotal, bool hwGatedAhb = true,
+                                    uint64_t *bootPrefetchPclks = nullptr, bool allowVfpStage = true)
+{
+  FramePeriodResult out{};
+  LivePath p = readPath(io, hwGatedAhb);
+  if (!p.ok) {
+    out.why = p.why;
+    return out;
+  }
+  if (waitFlush(io, unsigned(p.ctl), ~0u, kLatchTimeoutUs) < 0) {
+    out.why = "pending CTL flush did not settle";
+    return out;
+  }
+  countersOn(io, p);
+  SavedTiming prev = readTiming(io);
+  if (prev.hsyncSkew[0] || prev.hsyncSkew[1]) {
+    out.why = "non-zero INTF HSYNC skew";
+    return out;
+  }
+  const Mode *family = findMode(prev.familyHz);
+  if (!family) {
+    out.why = "unrecognized active horizontal family";
+    return out;
+  }
+  cold::Image im{};
+  if (!cold::image(*family, &im)) {
+    out.why = "failed to compute family link timing image";
+    return out;
+  }
+  const uint32_t htotal = im.timing.htotal;
+  const uint32_t baseVtotal = im.timing.vtotal;
+  const uint32_t wantVtotal = targetVtotal ? targetVtotal : baseVtotal;
+  const uint64_t maxVtotal = (uint64_t(baseVtotal) * family->hz) / kMinVrrHz;
+  if (wantVtotal < baseVtotal || wantVtotal > maxVtotal || wantVtotal > 0x10000u ||
+      uint64_t(wantVtotal) * htotal > 0xffffffffull) {
+    out.why = "target vtotal out of family range";
+    return out;
+  }
+
+  out.familyHz = family->hz;
+  out.htotal = htotal;
+  out.activeVtotal = prev.vtotal;
+  out.activePeriodNs = framePeriodNs(htotal, prev.vtotal);
+
+  cold::DsiWords dsiWord = im.dsi;
+  dsiWord.total = ((wantVtotal - 1u) << 16) | (htotal - 1u);
+  cold::IntfWords intfWord = im.intf;
+  intfWord.vsyncPeriod = wantVtotal * htotal;
+  const uint32_t wantVfp = im.timing.vfp + (wantVtotal - baseVtotal);
+  const cold::DsiWords wantDsi[2] = {dsiWord, dsiWord};
+  const cold::IntfWords wantIntf[2] = {intfWord, intfWord};
+
+  uint32_t wantFetch[2] = {prev.progFetch[0], prev.progFetch[1]};
+  uint32_t wantDrStart[2] = {prev.progDrStart[0], prev.progDrStart[1]};
+  const uint32_t qcomLead = qcomPrefetchLeadLines(*family);
+  const uint32_t maxBaseLead = im.timing.vfp > 1u ? (im.timing.vfp - 1u) : im.timing.vfp;
+  for (unsigned l = 0; l < 2; ++l) {
+    if (prev.config[l] & kIntfConfigProgFetch) {
+      uint64_t pclks = bootPrefetchPclks ? bootPrefetchPclks[l] : 0ull;
+      if (!pclks) {
+        if (!extractPrefetchPclks(prev.intf[l].vsyncPeriod, prev.intf[l].dispVEnd, prev.progFetch[l], &pclks,
+                                  prev.intf[l].hsyncCtl >> 16)) {
+          out.why = "invalid inherited PROG_FETCH register";
+          return out;
+        }
+        if (bootPrefetchPclks) bootPrefetchPclks[l] = pclks;
+      }
+      uint64_t lead = (pclks + uint64_t(htotal) - 1ull) / uint64_t(htotal);
+      if (lead < 1ull) lead = 1ull;
+      if (lead > maxBaseLead) lead = maxBaseLead;
+      if (qcomLead > lead) lead = qcomLead;
+      if (lead >= wantVtotal) {
+        out.why = "failed to compute PROG_FETCH register";
+        return out;
+      }
+      const uint64_t fetch64 = (uint64_t(wantVtotal) - lead) * uint64_t(htotal) + 1ull;
+      if (fetch64 > 0xffffffffull) {
+        out.why = "failed to compute PROG_FETCH register";
+        return out;
+      }
+      wantFetch[l] = uint32_t(fetch64);
+      wantDrStart[l] = progDrStartForFetch(wantFetch[l], htotal, wantVtotal, wantVfp);
+    }
+  }
+
+  if (timingMatches(prev, prev, wantDsi, wantIntf, wantFetch, wantDrStart)) {
+    if (io.modeUnderruns()) io.clearModeUnderruns();
+    out.activeVtotal = wantVtotal;
+    out.activePeriodNs = framePeriodNs(htotal, wantVtotal);
+    out.measuredMhz = (kPanelPclkHz * 1000ull + (uint64_t(htotal) * wantVtotal) / 2) / (uint64_t(htotal) * wantVtotal);
+    out.pv2 = readFrames(io);
+    out.ok = true;
+    out.alreadyActive = true;
+    out.why = "already active";
+    return out;
+  }
+
+  bool armedDynref = false;
+  if (!armProgDynref(io, unsigned(p.ctl), p.link[0].vtotal, p.link[0].htotal, prev,
+                     &armedDynref, &out.staged, &out.armLatchUs, &out.why)) {
+    if (out.staged) {
+      const SavedTiming errRb = readTiming(io);
+      if (errRb.vtotal) {
+        out.activeVtotal = errRb.vtotal;
+        out.activePeriodNs = framePeriodNs(errRb.htotal ? errRb.htotal : htotal, errRb.vtotal);
+      }
+      out.latchUnderruns = out.underruns = io.modeUnderruns();
+    }
+    return out;
+  }
+  if (armedDynref) prev = readTiming(io);
+
+  io.clearModeUnderruns();
+  StageDiag diag{};
+  Frames pv1{}, pv2{};
+  // Unlatched sentinel matching DpuPcc.h Apply::latchUs (single-commit stageAndLatch has no Phase 2 flush).
+  int32_t unusedFetchUs = -1;
+  if (!stageAndLatch(io, unsigned(p.ctl), p.link[0].vtotal, p.link[0].htotal, prev,
+                     wantVtotal, htotal, wantVfp, wantDsi, wantIntf, wantFetch, wantDrStart,
+                     &out.staged, &out.latchUs, &unusedFetchUs, &out.why, &diag, &pv1, &pv2, allowVfpStage)) {
+    out.frmDelta = diag.frmDelta;
+    out.mdpDelta = diag.mdpDelta;
+    out.urStage = diag.urStage;
+    out.urLine = diag.urLine;
+    if (out.staged) {
+      const SavedTiming errRb = readTiming(io);
+      // Defensive safety net matching switchMode(): if a shorter vtotal latched while PROG_FETCH stayed
+      // outside its VFP (e.g. > wantIntf.vsyncPeriod), restore target PROG_FETCH so mdp_vsync stays alive.
+      if (errRb.vtotal == wantVtotal) {
+        for (unsigned l = 0; l < 2; ++l) {
+          if ((errRb.config[l] & kIntfConfigProgFetch) &&
+              (errRb.progFetch[l] <= wantIntf[l].dispVEnd || errRb.progFetch[l] > wantIntf[l].vsyncPeriod))
+            io.wrMode(intfReg(l + 1, kIntfProgFetch), wantFetch[l]);
+        }
+      }
+      if (errRb.vtotal) {
+        out.activeVtotal = errRb.vtotal;
+        out.activePeriodNs = framePeriodNs(errRb.htotal ? errRb.htotal : htotal, errRb.vtotal);
+      }
+      out.latchUnderruns = out.underruns = io.modeUnderruns();
+    }
+    return out;
+  }
+
+  out.frmDelta = diag.frmDelta;
+  out.mdpDelta = diag.mdpDelta;
+  out.urStage = diag.urStage;
+  out.urLine = diag.urLine;
+  out.latchUnderruns = out.underruns = io.modeUnderruns();
+  if (out.latchUnderruns && !out.urLine && htotal)
+    out.urLine = io.rd(intfReg(1, kIntfUnderrunCount)) / htotal;
+  const SavedTiming rb = readTiming(io);
+  if (rb.vtotal) {
+    out.activeVtotal = rb.vtotal;
+    out.activePeriodNs = framePeriodNs(rb.htotal ? rb.htotal : htotal, rb.vtotal);
+  }
+  if (!timingMatches(rb, prev, wantDsi, wantIntf, wantFetch, wantDrStart)) {
+    out.why = "timing readback mismatch";
+    return out;
+  }
+  out.activeVtotal = wantVtotal;
+  out.activePeriodNs = framePeriodNs(htotal, wantVtotal);
+  out.pv2 = pv2;
+
+  Rate oneFrame{};
+  if (pv2.us > pv1.us) {
+    oneFrame.frames[0] = pv2.f[0] - pv1.f[0];
+    oneFrame.frames[1] = pv2.f[1] - pv1.f[1];
+    oneFrame.us = pv2.us - pv1.us;
+    oneFrame.milliHz = (uint64_t(oneFrame.frames[0]) * 1000000000ull + oneFrame.us / 2) / oneFrame.us;
+    const int64_t d = int64_t(oneFrame.frames[0]) - int64_t(oneFrame.frames[1]);
+    oneFrame.lockstep = oneFrame.frames[0] && oneFrame.frames[1] && d >= -1 && d <= 1;
+  }
+  out.measuredMhz = oneFrame.milliHz;
+  if (!rateMatchesPeriod(oneFrame, wantIntf[0].vsyncPeriod)) {
+    out.why = "target frame period out of band";
+    return out;
+  }
+  if (out.underruns) {
+    out.why = "INTF underrun at target frame period";
     return out;
   }
   out.ok = true;

@@ -159,6 +159,10 @@ Sm8750DpuVsyncCallback gVsyncCallback = nullptr;
 void *gVsyncContext = nullptr;
 volatile uint64_t gVsyncTimeAbs = 0;
 volatile uint64_t gVsyncSeq = 0;
+volatile uint32_t gActiveRefreshHz = kPanelBootHz;
+volatile uint32_t gActiveVtotal = 0;
+// Derived from board.toml kPanelBootHz (ErhaiDpuBoard.h) until DpuSlices publishes exact hardware framePeriodNs.
+volatile uint64_t gActivePeriodNs = 1000000000ull / kPanelBootHz;
 
 IOSimpleLock *ensureIntrLock()
 {
@@ -253,25 +257,51 @@ class KernelHw {
                                                    : "CTL_FLUSH polled instead");
   }
   uint64_t deadCount = 0;   // the SPI's entries when it was declared lost: any entry since is a delivered interrupt again
-  bool irqLive()
+  // Must be called with gIntrLock held (interrupts disabled): never calls IOLog/note().
+  bool irqLiveLocked(uint64_t *outRecoveredCount = nullptr, bool *outRecovered = nullptr)
   {
+    if (outRecovered) *outRecovered = false;
     if (miss.dead && attached && line.live() && line.count() != deadCount) {
       miss.dead = false;
       miss.run = 0;
-      note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again", (unsigned long long)deadCount);
+      if (outRecoveredCount) *outRecoveredCount = deadCount;
+      if (outRecovered) *outRecovered = true;
     }
     return attached && line.live() && !miss.dead;
   }
+  bool irqLive()
+  {
+    uint64_t recCount = 0;
+    bool rec = false;
+    bool live = false;
+    withIntrLock([&] { live = irqLiveLocked(&recCount, &rec); });
+    if (rec)
+      note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again", (unsigned long long)recCount);
+    return live;
+  }
   void irqMiss()
   {
-    if (miss.dead) return;
-    if (miss.miss()) {
-      deadCount = line.count();
-      note("vsync: %u pending vsyncs in a row not delivered (SPI 83 count %llu, %llu strays): polled until it delivers again", miss.run,
-           (unsigned long long)deadCount, (unsigned long long)line.strays);
-    }
+    uint32_t run = 0;
+    uint64_t dc = 0, strays = 0;
+    bool tripped = false;
+    withIntrLock([&] {
+      if (miss.dead) return;
+      if (miss.miss()) {
+        deadCount = line.count();
+        run = miss.run;
+        dc = deadCount;
+        strays = line.strays;
+        tripped = true;
+      }
+    });
+    if (tripped)
+      note("vsync: %u pending vsyncs in a row not delivered (SPI 83 count %llu, %llu strays): polled until it delivers again",
+           run, (unsigned long long)dc, (unsigned long long)strays);
   }
-  void irqDelivered() { miss.delivered(); }
+  void irqDelivered()
+  {
+    withIntrLock([&] { miss.delivered(); });
+  }
   uint64_t irqCount() const { return attached ? line.count() : 0; }
   uint32_t takeIrqBits() { return __atomic_exchange_n(&sticky, 0u, __ATOMIC_ACQ_REL); }
   void vsyncArm() { seen = waiter.now(); }
@@ -281,8 +311,17 @@ class KernelHw {
       IOSleep(1);
       return false;
     }
-    const uint32_t ms = (us + 999) / 1000;
-    const bool woke = waiter.wait(seen, ms ? ms : 1);
+    uint32_t waitUs = us;
+    // Under stretched VFP (e.g. 30 Hz = 33.3 ms), widen a normal 10 ms slice up to half of flip::kLatchTimeoutMs (42 ms)
+    // so the waiter covers one full frame period instead of timing out 2-3 times mid-frame and racing VSYNC edges.
+    if (us >= 10000u) {
+      constexpr uint64_t kMaxSliceUs = uint64_t(flip::kLatchTimeoutMs / 2u) * 1000ull;
+      const uint64_t perUs = __atomic_load_n(&gActivePeriodNs, __ATOMIC_ACQUIRE) / 1000ull;
+      const uint64_t needUs = perUs + perUs / 8ull;
+      if (needUs > waitUs) waitUs = uint32_t(needUs > kMaxSliceUs ? kMaxSliceUs : needUs);
+    }
+    const uint32_t ms = (waitUs + 999u) / 1000u;
+    const bool woke = waiter.wait(seen, ms ? ms : 1u);
     seen = waiter.now();
     return woke;
   }
@@ -465,7 +504,6 @@ const OSSymbol *volatile gSymbol;
 const OSSymbol *volatile gVsyncSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
-volatile uint32_t gActiveRefreshHz = kPanelBootHz;
 sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
 
@@ -491,7 +529,9 @@ void KernelHw::handler(void *context)
       }
       Sm8750DpuVsyncCallback cb = gVsyncCallback;
       void *ctx = gVsyncContext;
-      if (cb) cb(ctx, irqTs, seq);
+      const uint64_t periodNs = __atomic_load_n(&gActivePeriodNs, __ATOMIC_RELAXED);
+      const uint32_t vtotal = __atomic_load_n(&gActiveVtotal, __ATOMIC_RELAXED);
+      if (cb) cb(ctx, irqTs, seq, periodNs, vtotal);
       if (lock) IOSimpleLockUnlock(lock);
     }
     h->waiter.kick();
@@ -595,6 +635,26 @@ void flipSetRefreshHz(uint32_t hz)
   if (hz) __atomic_store_n(&gActiveRefreshHz, hz, __ATOMIC_RELEASE);
 }
 
+void flipSetFrameTiming(uint32_t scanHz, uint32_t vtotal, uint64_t periodNs)
+{
+  if (!ensureIntrLock()) {
+    if (scanHz) __atomic_store_n(&gActiveRefreshHz, scanHz, __ATOMIC_RELEASE);
+    if (vtotal) __atomic_store_n(&gActiveVtotal, vtotal, __ATOMIC_RELEASE);
+    if (periodNs) __atomic_store_n(&gActivePeriodNs, periodNs, __ATOMIC_RELEASE);
+    return;
+  }
+  gHw.withIntrLock([&] {
+    if (scanHz) {
+      __atomic_store_n(&gActiveRefreshHz, scanHz, __ATOMIC_RELEASE);
+      const uint32_t maxFrames = kSm8750DpuVsyncOffDelayMs * scanHz / 1000u;
+      if (gFlipper.vblankKeepFrames > maxFrames) gFlipper.vblankKeepFrames = maxFrames;
+      if (gFlipper.vblank.idleLeft > maxFrames) gFlipper.vblank.idleLeft = maxFrames;
+    }
+    if (vtotal) __atomic_store_n(&gActiveVtotal, vtotal, __ATOMIC_RELEASE);
+    if (periodNs) __atomic_store_n(&gActivePeriodNs, periodNs, __ATOMIC_RELEASE);
+  });
+}
+
 uint32_t flipPendingUnderruns(bool clear)
 {
   const uint32_t bits = clear ? __atomic_fetch_and(&gHw.sticky, ~flip::kUnderrunBits, __ATOMIC_ACQ_REL)
@@ -680,10 +740,12 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
     return true;
   }
   *result = kIOReturnSuccess;
+  uint64_t recCount = 0;
+  bool rec = false;
   gHw.withIntrLock([&] {
     const bool serving = __atomic_load_n(&gServing, __ATOMIC_ACQUIRE);
     const bool paused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
-    const bool live = serving && !paused && gHw.irqLive();
+    const bool live = serving && !paused && gHw.irqLiveLocked(&recCount, &rec);
     switch (r->op) {
       case kSm8750DpuVsyncRegister:
         gVsyncCallback = r->callback;
@@ -729,9 +791,13 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
     }
     r->timestampAbs = gVsyncTimeAbs;
     r->seq = gVsyncSeq;
+    r->periodNs = __atomic_load_n(&gActivePeriodNs, __ATOMIC_ACQUIRE);
+    r->vtotal = __atomic_load_n(&gActiveVtotal, __ATOMIC_ACQUIRE);
     r->irqLive = live ? 1u : 0u;
     r->active = gFlipper.vblank.enabled ? 1u : 0u;
   });
+  if (rec)
+    note("vsync: SPI 83 delivers again (count %llu): interrupt-driven waits again", (unsigned long long)recCount);
   return true;
 }
 

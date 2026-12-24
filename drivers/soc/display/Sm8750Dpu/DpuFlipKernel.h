@@ -33,6 +33,7 @@ IOLock *flipTransactionLock();
 bool flipPanelPaused();                      // caller holds flipTransactionLock()
 void flipInvalidateCleanEpochs();            // caller holds flipTransactionLock()
 void flipSetRefreshHz(uint32_t hz);          // updates active nominal rate for VBlank off-delay
+void flipSetFrameTiming(uint32_t scanHz, uint32_t vtotal, uint64_t periodNs);
 uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the interrupt handler
 
 // The panel worker calls these as a pair after the flip ladder has finished.

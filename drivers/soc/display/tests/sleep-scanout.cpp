@@ -32,6 +32,8 @@ struct FakeIntf {
   uint32_t startDelayMs[2] = {2, 3};
   uint32_t elapsedStopMs[2] = {};
   uint32_t elapsedStartMs[2] = {};
+  uint32_t framePeriodMs = 8;
+  uint32_t frameAccumMs[2] = {};
   bool stuckOn[2] = {false, false};
   bool stuckOff[2] = {false, false};
   bool busDead = false;
@@ -73,7 +75,13 @@ struct FakeIntf {
         elapsedStartMs[i] += ms;
         if (!stuckOff[i] && elapsedStartMs[i] >= startDelayMs[i]) st[i] = 1;
       }
-      if ((st[i] & 1u) && (cen[i] & 1u)) f[i] += (ms >= 8 ? ms / 8 : 1);
+      if ((st[i] & 1u) && (cen[i] & 1u)) {
+        frameAccumMs[i] += ms;
+        if (frameAccumMs[i] >= framePeriodMs) {
+          f[i] += frameAccumMs[i] / framePeriodMs;
+          frameAccumMs[i] %= framePeriodMs;
+        }
+      }
     }
   }
 };
@@ -180,6 +188,26 @@ static void testStopResumeLifecycle()
     const Outcome s = stop(rd, wr, dl, true, "open", st);
     CHECK(!s.ok && !st.stopped && st.stoppedMask == 0u && !std::strcmp(s.why, "still-running"));
     CHECK(hw.te[0] == 1u && hw.te[1] == 1u); // restored!
+  }
+
+  // 6. 30 Hz VRR floor (33 ms/frame): stop and resume both confirm across > 1 full 30 Hz frame
+  {
+    FakeIntf hw;
+    hw.framePeriodMs = 33;
+    hw.stopDelayMs[0] = hw.stopDelayMs[1] = 33;
+    hw.startDelayMs[0] = hw.startDelayMs[1] = 33;
+    State st;
+    auto rd = [&](uint32_t o) { return hw.rd(o); };
+    auto wr = [&](uint32_t o, uint32_t v) { hw.wr(o, v); };
+    auto dl = [&](uint32_t us) { hw.delayUs(us); };
+
+    const Outcome s = stop(rd, wr, dl, true, "open", st);
+    CHECK(s.ok && s.wroteMask == 3u && !std::strcmp(s.why, "stopped"));
+    CHECK(st.stopped && st.stoppedMask == 3u);
+
+    const Outcome r = start(rd, wr, dl, st);
+    CHECK(r.ok && r.wroteMask == 3u && !std::strcmp(r.why, "running"));
+    CHECK(r.after.f[0] > r.before.f[0] && r.after.f[1] > r.before.f[1]);
   }
 }
 

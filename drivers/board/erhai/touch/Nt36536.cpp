@@ -202,6 +202,9 @@ class ErhaiTouchHID : public IOService {
     uint32_t badChecksums = 0;
     PatRotation rotation{};
     bool contactsDown = false;
+    bool penWasDown = false;
+    uint64_t lastDisplayBoostNs = 0;
+    const OSSymbol *displayBoostSym = nullptr;
     ErhaiStylusHID *pen=nullptr;
     erhaitouch::stylus::NtPen penCodec{};
     uint32_t penWanted=0;
@@ -262,9 +265,24 @@ class ErhaiTouchHID : public IOService {
         sendPen();
         return true;
     }
+    void boostDisplay(bool edgeDown) {
+        if (!displayBoostSym) return;
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        // Immediate on contact-down edge; keep sustained drags within VrrController's 400 ms touch hold (GopRefresh.h).
+        if (!edgeDown && lastDisplayBoostNs && nowNs >= lastDisplayBoostNs && nowNs - lastDisplayBoostNs < 150000000ULL)
+            return;
+        lastDisplayBoostNs = nowNs;
+        if (IOService *disp = displayFollow.copyDisplay()) {
+            disp->callPlatformFunction(displayBoostSym, false, nullptr, nullptr, nullptr, nullptr);
+            disp->release();
+        }
+    }
     void sendPen(){
         if(!pen)return;
-        if(penReport[1]){sm8750_cpu_input_boost();sm8750_gpu_input_boost();}
+        const bool down = penReport[1] != 0;
+        if(down){sm8750_cpu_input_boost();sm8750_gpu_input_boost();boostDisplay(!penWasDown);}
+        penWasDown = down;
         if(penReportBuf){
             memcpy(penReportBuf->getBytesNoCopy(),penReport,sizeof(penReport));
             pen->handleReport(penReportBuf);
@@ -756,8 +774,9 @@ void ErhaiTouchHID::processContacts(const InjectPoint *pts, unsigned count) {
         mask |= 1u << (id - 1);
         nc[outCount++] = NativeContact{uint8_t(id), pts[i].palm, pts[i].px, pts[i].py};
     }
+    const bool wasDown = contactsDown;
     contactsDown = outCount != 0;
-    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); }
+    if (outCount) { sm8750_cpu_input_boost(); sm8750_gpu_input_boost(); boostDisplay(!wasDown); }
     if (!screen) return;
     NativeOut no;
     nativeUpdate(nativeRouter, nc, outCount, height, width, no);
@@ -1222,6 +1241,7 @@ void ErhaiTouchHID::releaseBus() {
     }
     OSSafeReleaseNULL(screenReportBuf);
     OSSafeReleaseNULL(penReportBuf);
+    OSSafeReleaseNULL(displayBoostSym);
     if (screenLock) { IOLockFree(screenLock); screenLock = nullptr; }
     if (injectLock) { IOLockFree(injectLock); injectLock = nullptr; }
     if (injectNext) { IOFreeData(injectNext, sizeof(InjectScript)); injectNext = nullptr; }
@@ -1310,6 +1330,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
     }
 
     registerTouchSysctls(this, irqOk && injectEnabled);
+    displayBoostSym = OSSymbol::withCStringNoCopy(sm8750display::kInputBoostFunction);
     const bool watchingDisplay = displayFollow.start(&ErhaiTouchHID::displayPowerChanged, this, &ErhaiTouchHID::displayPublished);
     if (!watchingDisplay) {
         IOLog("ErhaiTouch: failed to watch NativeGopDisplay\n");

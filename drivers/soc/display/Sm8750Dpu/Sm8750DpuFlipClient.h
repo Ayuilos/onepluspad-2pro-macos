@@ -27,21 +27,46 @@
 // Synchronous lit-panel refresh-rate switch (DpuModeSwitch.h). Runs on Sm8750Dpu's slices worker under the flip
 // transaction lock. Call from a thread outside NativeGopDisplay's work-loop gate.
 #define kSm8750DpuModeFunction "Sm8750DpuMode"
-#define kSm8750DpuModeVersion 1u
+#define kSm8750DpuModeVersion 2u
 
 struct Sm8750DpuModeRequest {
   uint32_t size;          // sizeof(Sm8750DpuModeRequest)
   uint32_t version;       // kSm8750DpuModeVersion
   uint32_t hz;            // requested nominal refresh rate (e.g. 144 or 120)
   // out
-  uint32_t activeHz;      // verified active nominal rate after the call (0 if unverified)
+  uint32_t activeHz;      // verified active mode family rate after the call (0 if unverified)
+  uint32_t activeVtotal;  // verified active hardware vtotal after the call (may remain VFP-stretched on rollback)
+  uint64_t activePeriodNs;// verified active hardware frame period in ns after the call
   uint64_t measuredMhz;   // INTF1 measured rate in milli-Hz
+};
+
+// Same-htotal VFP frame-period update within the active mode family (DpuModeSwitch.h).
+// async == 1 enqueues latest vtotal on Sm8750Dpu's slices worker without blocking; async == 0 waits for latch.
+// queryOnly == 1 reads active timing and sequence counters without enqueuing a transition.
+#define kSm8750DpuFramePeriodFunction "Sm8750DpuFramePeriod"
+#define kSm8750DpuFramePeriodVersion 2u
+
+struct Sm8750DpuFramePeriodRequest {
+  uint32_t size;            // sizeof(Sm8750DpuFramePeriodRequest)
+  uint32_t version;         // kSm8750DpuFramePeriodVersion
+  uint32_t vtotal;          // requested total vertical lines in active htotal family (0 = restore ceiling)
+  uint32_t async;           // 1 = non-blocking latest-wins enqueue; 0 = synchronous wait
+  uint32_t queryOnly;       // 1 = read active timing & req/done sequence counters without enqueuing
+  // out
+  uint32_t activeHz;        // active horizontal family ceiling Hz (144, 120, 90)
+  uint32_t activeHtotal;    // per-link compressed htotal (636, 712, 1016)
+  uint32_t activeVtotal;    // latched vtotal
+  uint64_t activePeriodNs;  // exact hardware frame period in ns
+  uint64_t measuredMhz;     // INTF1/2 hardware frame-counter rate in milli-Hz
+  uint64_t reqSeq;          // ticket assigned to this request (or latest enqueued ticket when queryOnly == 1)
+  uint64_t doneSeq;         // last ticket completed by Sm8750Dpu's slices worker
+  int32_t lastResult;       // IOReturn of the last completed frame-period transition
 };
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
 #define kSm8750DpuVsyncFunction "Sm8750DpuVsync"
-#define kSm8750DpuVsyncVersion 1u
+#define kSm8750DpuVsyncVersion 3u
 // Linux drm_vblank.c drm_vblank_offdelay: the vsync interrupt stays on this long after the last activity.
 constexpr uint32_t kSm8750DpuVsyncOffDelayMs = 5000;
 
@@ -49,10 +74,10 @@ enum Sm8750DpuVsyncOp : uint32_t {
   kSm8750DpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state
   kSm8750DpuVsyncActivity = 1,   // mark display active: keep INTF1 vsync IRQ on for idleFrames (0 -> default)
   kSm8750DpuVsyncDisable = 2,    // clear keep-alive (e.g. display off or teardown)
-  kSm8750DpuVsyncQuery = 3,      // read latest (timestampAbs, seq, irqLive, active) without mutating state
+  kSm8750DpuVsyncQuery = 3,      // read latest (timestampAbs, seq, irqLive, active, periodNs, vtotal)
 };
 
-typedef void (*Sm8750DpuVsyncCallback)(void *context, uint64_t timestampAbs, uint64_t seq);
+typedef void (*Sm8750DpuVsyncCallback)(void *context, uint64_t timestampAbs, uint64_t seq, uint64_t periodNs, uint32_t vtotal);
 
 struct Sm8750DpuVsyncRequest {
   uint32_t size;                // sizeof(Sm8750DpuVsyncRequest)
@@ -64,6 +89,8 @@ struct Sm8750DpuVsyncRequest {
   // out
   uint64_t timestampAbs;        // latest hardware vsync mach_absolute_time() (0 if none yet)
   uint64_t seq;                 // monotonic hardware vsync sequence number
+  uint64_t periodNs;            // active hardware frame period in ns (0 if unknown)
+  uint32_t vtotal;              // active hardware vtotal in lines (0 if unknown)
   uint32_t irqLive;             // 1 if Sm8750Dpu is serving, not paused, and SPI 83 vsync IRQ is live
   uint32_t active;              // 1 if INTF1 vsync IRQ is currently enabled
 };

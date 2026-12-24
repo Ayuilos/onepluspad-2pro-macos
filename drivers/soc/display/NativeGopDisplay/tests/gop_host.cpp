@@ -2409,6 +2409,306 @@ static void testTimedPresent()
     CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
 }
 
+static void testRangeAttributes()
+{
+    using namespace goprefresh;
+    auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
+    uint64_t w[kWords] = {};
+    CHECK(rangeAttributes(30, 144, 2800, toAbs, w));
+    CHECK(w[kMinFixed] == periodFixed(144) && w[kMinAbs] == toAbs(periodNs(144)));
+    CHECK(w[kMaxFixed] == periodFixed(30) && w[kMaxAbs] == toAbs(periodNs(30)));
+    CHECK(w[kStepFixed] == ((2800ull << 32) / 1000000000ull) && w[kStepAbs] == toAbs(2800));
+    CHECK(rangeAttributes(30, 120, 3135, toAbs, w));
+    CHECK(w[kMinFixed] == periodFixed(120) && w[kMaxFixed] == periodFixed(30) && w[kStepAbs] == toAbs(3135));
+    CHECK(rangeAttributes(30, 90, 4474, toAbs, w));
+    CHECK(w[kMinFixed] == periodFixed(90) && w[kMaxFixed] == periodFixed(30) && w[kStepAbs] == toAbs(4474));
+    CHECK(rangeAttributes(30, 144, 0, toAbs, w) && w[kStepFixed] == 0 && w[kStepAbs] == 0);
+    CHECK(!rangeAttributes(23, 144, 2800, toAbs, w));
+    CHECK(!rangeAttributes(144, 120, 2800, toAbs, w));
+    CHECK(!rangeAttributes(30, 241, 2800, toAbs, w));
+}
+
+static void testVrrController()
+{
+    using namespace goprefresh;
+    // Exact integer vtotal mapping across all 3 horizontal-porch families.
+    CHECK(vtotalForRate(144, 2480, 60) == 5952u);
+    CHECK(vtotalForRate(144, 2480, 30) == 11904u);
+    CHECK(vtotalForRate(144, 2480, 24) == 7440u);   // 2x = 48 Hz
+    CHECK(vtotalForRate(120, 2658, 60) == 5316u);
+    CHECK(vtotalForRate(120, 2658, 30) == 10632u);
+    CHECK(vtotalForRate(120, 2658, 24, 30, true) == 6645u);    // 2x = 48 Hz
+    CHECK(vtotalForRate(120, 2658, 24, 30, false) == 4430u);   // 3x = 72 Hz even vtotal if odd vtotal disallowed
+    CHECK(vtotalForRate(90, 2480, 60) == 3720u);
+    CHECK(vtotalForRate(90, 2480, 30) == 7440u);
+    CHECK(vtotalForRate(90, 2480, 24) == 4650u);
+
+    constexpr uint64_t kTick144 = 6944444ull;
+    constexpr uint64_t kTick90 = 11111111ull;
+
+    // Pulldown-quantized 60 fps on 144 Hz (2/3 ticks: 13.89 ms & 20.83 ms) locks onto 60 Hz (vtotal = 5952),
+    // and holds across a delayed + sub-9.5ms catch-up pair (26.67 ms + 6.67 ms = 33.34 ms).
+    {
+        VrrController v;
+        v.configure(144, 2480);
+        uint64_t t = 1000000000ull;
+        const unsigned pattern[9] = {0, 2, 2, 3, 2, 3, 2, 2, 3};
+        uint32_t vt = 0;
+        for (unsigned ticks : pattern) {
+            t += ticks * kTick144;
+            vt = v.onBaseSwap(t, 0, kTick144);
+        }
+        CHECK(v.state == VrrState::VideoLocked && v.lockedFps == 60u && vt == 5952u);
+        t += 26670000ull;
+        CHECK(v.onBaseSwap(t, 0, 16666667ull) == 5952u && v.state == VrrState::VideoLocked);
+        t += 6670000ull;
+        CHECK(v.onBaseSwap(t, 0, 16666667ull) == 5952u && v.state == VrrState::VideoLocked);
+    }
+
+    // Pulldown-quantized 30 fps on 144 Hz (4/5 ticks: 34.72 ms & 27.78 ms) locks onto 30 Hz (vtotal = 11904),
+    // holds across a late+catchup pair and stray background menu-bar swaps, and exits on 4 fast interactive frames.
+    {
+        VrrController v;
+        v.configure(144, 2480);
+        uint64_t t = 1000000000ull;
+        const unsigned pattern[9] = {0, 5, 5, 5, 5, 4, 5, 5, 5};
+        uint32_t vt = 0;
+        for (unsigned ticks : pattern) {
+            t += ticks * kTick144;
+            vt = v.onBaseSwap(t, 0, kTick144);
+        }
+        CHECK(v.state == VrrState::VideoLocked && v.lockedFps == 30u && vt == 11904u);
+        // Transient late + immediate catch-up pair (41 ms + 25.67 ms = 66.67 ms) holds lock.
+        t += 41000000ull;
+        CHECK(v.onBaseSwap(t, 0, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        t += 25666667ull;
+        CHECK(v.onBaseSwap(t, 0, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        // Stray untimed background composite (requestedNs = 0 at +6 ms) must not wipe prevRequestedNs or break lock.
+        uint64_t req = t + 33333333ull;
+        t += 33333333ull;
+        CHECK(v.onBaseSwap(t, req, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        t += 6000000ull;
+        CHECK(v.onBaseSwap(t, 0, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        t += 27333333ull;
+        req += 33333333ull;
+        CHECK(v.onBaseSwap(t, req, 33333333ull) == 11904u && v.state == VrrState::VideoLocked && v.outlierCount == 0u);
+        // Timed split interval (+12 ms then +21.33 ms) followed by normal +33.33 ms holds lock without bouncing.
+        t += 12000000ull;
+        req += 12000000ull;
+        CHECK(v.onBaseSwap(t, req, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        t += 21333333ull;
+        req += 21333333ull;
+        CHECK(v.onBaseSwap(t, req, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        t += 33333333ull;
+        req += 33333333ull;
+        CHECK(v.onBaseSwap(t, req, 33333333ull) == 11904u && v.state == VrrState::VideoLocked && v.outlierCount == 0u);
+        // Sustained fast interactive burst without touch/cursor (4 consecutive 6.94 ms frames) exits to ceiling on swap #4.
+        for (unsigned k = 0; k < 3; ++k) {
+            t += kTick144;
+            CHECK(v.onBaseSwap(t, 0, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        }
+        t += kTick144;
+        CHECK(v.onBaseSwap(t, 0, 33333333ull) == 2480u && v.state == VrrState::ActiveCeiling);
+    }
+
+    // Pulldown-quantized 24 fps on 90 Hz (4,4,4,3 ticks) locks onto 48 Hz (vtotal = 4650).
+    {
+        VrrController v;
+        v.configure(90, 2480);
+        uint64_t t = 1000000000ull;
+        const unsigned pattern[9] = {0, 4, 4, 4, 3, 4, 4, 4, 3};
+        uint32_t vt = 0;
+        for (unsigned ticks : pattern) {
+            t += ticks * kTick90;
+            vt = v.onBaseSwap(t, 0, kTick90);
+        }
+        CHECK(v.state == VrrState::VideoLocked && v.lockedFps == 24u && vt == 4650u);
+    }
+
+    // Broadcast rates (23.976, 29.97, 59.94 fps) via kSwapInfoA requested timestamps lock cleanly.
+    const std::pair<uint64_t, uint32_t> broadcast[] = {
+        {16683333ull, 5952u},
+        {33366667ull, 11904u},
+        {41708333ull, 7440u},
+    };
+    for (const auto &bc : broadcast) {
+        VrrController v;
+        v.configure(144, 2480);
+        uint64_t t = 1000000000ull, req = 5000000000ull;
+        uint32_t vt = 0;
+        for (unsigned i = 0; i < 9; ++i) {
+            t += bc.first;
+            req += bc.first;
+            vt = v.onBaseSwap(t, req, kTick144);
+        }
+        CHECK(v.state == VrrState::VideoLocked && vt == bc.second);
+    }
+
+    // Erratic bimodal UI burst (mean ~16.75 ms from 7+7+7+46 ms) must NOT false-lock onto 60 fps.
+    {
+        VrrController v;
+        v.configure(144, 2480);
+        uint64_t t = 1000000000ull;
+        const uint64_t burst[9] = {0, 7000000, 7000000, 7000000, 46000000, 7000000, 7000000, 7000000, 46000000};
+        for (uint64_t dt : burst) {
+            t += dt;
+            CHECK(v.onBaseSwap(t, 0, kTick144) == 2480u);
+        }
+        CHECK(v.state == VrrState::ActiveCeiling);
+    }
+
+    // 2.0 s static idle drop, isolated 60 s clock-tick immunity, two-swap wake, and frame-0 touch boost.
+    {
+        VrrController v;
+        v.configure(144, 2480);
+        uint64_t t = 1000000000ull;
+        CHECK(v.onBaseSwap(t, 0, kTick144) == 2480u);
+        CHECK(v.onIdleTimeout(t + 1990000000ull) == 2480u && v.state == VrrState::ActiveCeiling);
+        CHECK(v.onIdleTimeout(t + 2000000000ull) == 11904u && v.state == VrrState::IdleMin);
+        // Isolated 1-per-60s clock tick stays at 30 Hz (IdleMin).
+        t += 60000000000ull;
+        CHECK(v.onBaseSwap(t, 0, 33333333ull) == 11904u && v.state == VrrState::IdleMin);
+        // Two swaps within 250 ms wake immediately to ceiling.
+        t += 16666667ull;
+        CHECK(v.onBaseSwap(t, 0, 33333333ull) == 2480u && v.state == VrrState::ActiveCeiling);
+        // Drop back to idle, then touch boost returns baseVtotal immediately on frame 0 and holds ceiling for 400 ms.
+        t += 2100000000ull;
+        CHECK(v.onIdleTimeout(t) == 11904u && v.state == VrrState::IdleMin);
+        CHECK(v.onTouchBoost(t + 1000000ull) == 2480u && v.state == VrrState::ActiveCeiling);
+        CHECK(v.onIdleTimeout(t + 100000000ull) == 2480u && v.state == VrrState::ActiveCeiling);
+        // Touch boost also exits VideoLocked immediately.
+        VrrController v2;
+        v2.configure(120, 2658);
+        uint64_t tv = 1000000000ull;
+        for (unsigned i = 0; i < 9; ++i) {
+            tv += 33333333ull;
+            v2.onBaseSwap(tv, tv, 8333333ull);
+        }
+        CHECK(v2.state == VrrState::VideoLocked && v2.targetVtotal == 10632u);
+        CHECK(v2.onTouchBoost(tv + 5000000ull) == 2658u && v2.state == VrrState::ActiveCeiling);
+    }
+
+    // Repeated untimed background composites (requestedNs == 0, e.g. FlClash / menu bar) must not break timed
+    // VideoLocked or prevent lock-in, while stopping the timed stream (> 250 ms gap or >= 8 consecutive untimed swaps)
+    // immediately unlocks back to ActiveCeiling.
+    {
+        VrrController v;
+        v.configure(144, 2480);
+        uint64_t t = 1000000000ull;
+        // Lock onto 30 fps timed video even with stray untimed composites injected mid-window.
+        for (unsigned i = 0; i < 12; ++i) {
+            t += 33333333ull;
+            v.onBaseSwap(t, t, kTick144);
+            if (i == 3 || i == 7)
+                v.onBaseSwap(t + 10000000ull, 0ull, kTick144);
+        }
+        CHECK(v.state == VrrState::VideoLocked && v.targetVtotal == 11904u && v.lockedTimed);
+        // Inject 6 consecutive untimed composites inside a single 33 ms video interval -> stays locked with 0 outliers.
+        for (unsigned s = 1; s <= 6; ++s) {
+            CHECK(v.onBaseSwap(t + s * 4000000ull, 0ull, 33333333ull) == 11904u);
+            CHECK(v.state == VrrState::VideoLocked && v.outlierCount == 0u);
+        }
+        // 50 periodic bursts of 4 untimed composites across steady 30 fps timed playback -> never bounces to ceiling.
+        for (unsigned f = 0; f < 50; ++f) {
+            t += 33333333ull;
+            CHECK(v.onBaseSwap(t, t, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+            for (unsigned s = 1; s <= 4; ++s)
+                CHECK(v.onBaseSwap(t + s * 5000000ull, 0ull, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        }
+        // Stopping timed video (> 250 ms without requestedNs != 0) unlocks to ceiling on the next untimed swap.
+        t += 300000000ull;
+        CHECK(v.onBaseSwap(t, 0ull, 33333333ull) == 2480u && v.state == VrrState::ActiveCeiling);
+        // Re-lock and verify >= 8 consecutive untimed swaps without a timed frame also unlock to ceiling.
+        for (unsigned i = 0; i < 12; ++i) {
+            t += 33333333ull;
+            v.onBaseSwap(t, t, kTick144);
+        }
+        CHECK(v.state == VrrState::VideoLocked && v.targetVtotal == 11904u);
+        for (unsigned s = 1; s <= 7; ++s)
+            CHECK(v.onBaseSwap(t + s * 10000000ull, 0ull, 33333333ull) == 11904u && v.state == VrrState::VideoLocked);
+        CHECK(v.onBaseSwap(t + 80000000ull, 0ull, 33333333ull) == 2480u && v.state == VrrState::ActiveCeiling);
+    }
+
+    // Async VtotalRequestTracker: failed 30 -> 144 Hz touch boost reconciles via ticket doneSeq and retries immediately,
+    // stale > 100 ms requests self-heal, and happy-path VSync observeActive clears in-flight state with zero queries.
+    {
+        VtotalRequestTracker tr;
+        uint64_t t = 5000000000ull;
+        // Idle at 11904 -> touch boost wants 2480: enqueues ticket 1.
+        CHECK(tr.evaluate(2480u, 11904u, t) == VtotalDispatch::Enqueue);
+        tr.recordEnqueued(2480u, 1ull, t);
+        // Within 16 ms latch window: no duplicate enqueue.
+        CHECK(tr.evaluate(2480u, 11904u, t + 10000000ull) == VtotalDispatch::Noop);
+        // At 20 ms: asks to poll DpuSlices completion.
+        CHECK(tr.evaluate(2480u, 11904u, t + 20000000ull) == VtotalDispatch::QueryThenDecide);
+        // Suppose DpuSlices finished ticket 1 with failure (doneSeq == 1, hardware still at 11904):
+        tr.reconcileQuery(11904u, 1ull);
+        CHECK(tr.inFlightTicket == 0ull);
+        CHECK(tr.evaluate(2480u, 11904u, t + 20000000ull) == VtotalDispatch::Enqueue);
+        // Retry enqueues ticket 2; happy-path VSync IRQ reports activeVtotal == 2480 -> zero queries needed.
+        tr.recordEnqueued(2480u, 2ull, t + 20000000ull);
+        CHECK(tr.evaluate(2480u, 2480u, t + 27000000ull) == VtotalDispatch::Noop && tr.inFlightTicket == 0ull);
+        // Stale timeout (> 100 ms) also self-heals even without query reply.
+        CHECK(tr.evaluate(11904u, 2480u, t + 50000000ull) == VtotalDispatch::Enqueue);
+        tr.recordEnqueued(11904u, 3ull, t + 50000000ull);
+        CHECK(tr.evaluate(11904u, 2480u, t + 160000000ull) == VtotalDispatch::Enqueue && tr.inFlightTicket == 0ull);
+    }
+    // Waking from 30 Hz IdleMin or VideoLocked(30) into 60 fps while async hardware VFP still lags at 11904
+    // must NOT falsely re-lock to 30 Hz on VSYNC-throttled 33.33 ms swaps; once hardware latches 2480, lock to 5952.
+    {
+        VrrController c;
+        c.configure(144u, 2480u, kVrrMinHz, true);
+        uint64_t t = 1000000000ull;
+        CHECK(c.onIdleTimeout(t + 3000000000ull) == 11904u && c.state == VrrState::IdleMin);
+        t += 4000000000ull;
+        // First 60 fps swap while IdleMin: isolated-tick guard keeps 11904; second wakes to ActiveCeiling (2480).
+        CHECK(c.onBaseSwap(t, t + 33333333ull, 33333333ull, 11904u) == 11904u && c.state == VrrState::IdleMin);
+        t += 33333333ull;
+        CHECK(c.onBaseSwap(t, t + 33333333ull, 33333333ull, 11904u) == 2480u && c.state == VrrState::ActiveCeiling);
+        // Simulate 10 VSYNC-throttled 33.33 ms swaps while hardware still reports hwActiveVtotal = 11904.
+        for (unsigned i = 0; i < 10; ++i) {
+            t += 33333333ull;
+            CHECK(c.onBaseSwap(t, t + 33333333ull, 33333333ull, 11904u) == 2480u);
+            CHECK(c.state == VrrState::ActiveCeiling);
+        }
+        // Hardware now latches 2480 (144 Hz): 60 fps swaps arrive at 16.67 ms and lock cleanly to 5952 (60 Hz).
+        for (unsigned i = 0; i < 8; ++i) {
+            t += 16666667ull;
+            const uint32_t vt = c.onBaseSwap(t, t + 16666667ull, 6944444ull, 2480u);
+            if (i < 7)
+                CHECK(vt == 2480u);
+            else
+                CHECK(vt == 5952u && c.state == VrrState::VideoLocked && c.lockedFps == 60u);
+        }
+    }
+    {
+        VrrController c;
+        c.configure(144u, 2480u, kVrrMinHz, true);
+        uint64_t t = 1000000000ull;
+        for (unsigned i = 0; i < 9; ++i) {
+            t += 33333333ull;
+            (void)c.onBaseSwap(t, t + 33333333ull, 6944444ull, 2480u);
+        }
+        CHECK(c.state == VrrState::VideoLocked && c.targetVtotal == 11904u);
+        // 600 ms gap between stopping 30 fps player and launching 60 fps player; hwActiveVtotal still lags at 11904.
+        t += 600000000ull;
+        CHECK(c.onBaseSwap(t, 0ull, 33333333ull, 11904u) == 2480u && c.state == VrrState::ActiveCeiling);
+        for (unsigned i = 0; i < 10; ++i) {
+            t += 33333333ull;
+            CHECK(c.onBaseSwap(t, t + 33333333ull, 33333333ull, 11904u) == 2480u);
+            CHECK(c.state == VrrState::ActiveCeiling);
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            t += 16666667ull;
+            const uint32_t vt = c.onBaseSwap(t, t + 16666667ull, 6944444ull, 2480u);
+            if (i < 7)
+                CHECK(vt == 2480u);
+            else
+                CHECK(vt == 5952u && c.state == VrrState::VideoLocked && c.lockedFps == 60u);
+        }
+    }
+}
+
 static void testFrameInfo()
 {
     static const char *const expected[] = {
@@ -2443,6 +2743,8 @@ int main()
 {
     testPresentationContent();
     testRefreshContract();
+    testRangeAttributes();
+    testVrrController();
     testVsyncPacing();
     testPeriodTracker();
     testTimedPresent();

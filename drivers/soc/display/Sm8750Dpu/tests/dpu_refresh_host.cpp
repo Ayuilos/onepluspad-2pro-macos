@@ -931,6 +931,99 @@ static void testLiveSiliconAblBootAndSiliconRunRegressions()
   }
 }
 
+static void testFramePeriodVrr()
+{
+  const Mode *m144 = findMode(144), *m120 = findMode(120), *m90 = findMode(90);
+  CHECK(m144 && m120 && m90);
+  cold::Image im144{}, im120{}, im90{};
+  CHECK(cold::image(*m144, &im144) && cold::image(*m120, &im120) && cold::image(*m90, &im90));
+
+  // 1. Live ABL 25-line boot state -> switch to 144 Hz, then VFP-stretch across 60/48/30/24/144 Hz.
+  model::Dpu hw;
+  hw.initFromMode(*m120, kPanelPclkHz, 25u);
+  for (unsigned i = 1; i <= 2; ++i) {
+    hw.regs[intfReg(i, kIntfConfig)] = 0x80800000u;
+    hw.regs[intfReg(i, kIntfConfig2)] = 0x00001111u;
+    hw.intf[i].activeConfig2 = hw.intf[i].shadowConfig2 = 0x00001111u;
+  }
+  hw.minPrefillLines = 79u;
+  hw.requireProgDynrefOnHvChange = true;
+  hw.requireCleanDsiFlush = true;
+  hw.requireDelayPrgFetch = true;
+  uint64_t bootPrefetch[2] = {};
+
+  CHECK(switchMode(hw, 144, true, bootPrefetch).ok);
+  const size_t votesAt144 = hw.bandwidthVoteModes.size();
+  const std::pair<uint32_t, uint32_t> steps144[] = {
+      {5952u, 60u}, {7440u, 48u}, {11904u, 30u}, {14880u, 24u}, {2480u, 144u},
+  };
+  for (const auto &st : steps144) {
+    const FramePeriodResult r = switchFramePeriod(hw, st.first, true, bootPrefetch, true);
+    CHECK(r.ok && r.staged && !r.alreadyActive && r.familyHz == 144u && r.htotal == 636u && r.activeVtotal == st.first);
+    CHECK(r.underruns == 0u && r.latchUnderruns == 0u && nearMhz(r.measuredMhz, st.second));
+    CHECK(!hw.dsi[0].db && !hw.dsi[1].db && !hw.dsi[0].flushHigh && !hw.dsi[1].flushHigh);
+    CHECK(hw.regs[intfReg(1, kIntfProgFetch)] == (st.first - 25u) * 636u + 1u);
+    CHECK(hw.regs[intfReg(1, kIntfProgDrStart)] == st.first - 25u);
+    CHECK(hw.bandwidthVoteModes.size() == votesAt144);   // zero MM0 votes during same-family VFP stretching
+    // Repeat same vtotal hits zero-store alreadyActive fast path.
+    const size_t storesBefore = hw.stores.size();
+    const FramePeriodResult noop = switchFramePeriod(hw, st.first, true, bootPrefetch, true);
+    CHECK(noop.ok && noop.alreadyActive && !noop.staged && hw.stores.size() == storesBefore);
+  }
+
+  // 2. Mid-VFP touch-wakeup test: drop to 30 Hz (11904), advance raster to line ~4500 (> 2480), wake to 144 Hz (2480).
+  CHECK(switchFramePeriod(hw, 11904u, true, bootPrefetch, true).ok);
+  CHECK(waitLines(hw, 4400u, 4600u, 11904u, kLatchTimeoutUs, lineNsFor(636u)));
+  {
+    const FramePeriodResult wake = switchFramePeriod(hw, 2480u, true, bootPrefetch, true);
+    CHECK(wake.ok && wake.staged && wake.activeVtotal == 2480u && wake.frmDelta == 1u && wake.mdpDelta == 2u);
+    CHECK(wake.underruns == 0u && nearMhz(wake.measuredMhz, 144u));
+  }
+
+  // 3. Cross-mode MM0 ordering regression: while 144 Hz family is VRR-stretched at 30 Hz (11904), switchMode(120)
+  // must recognize familyHz == 144 (raising == false) and downgrade MM0 only AFTER 120 Hz (htotal = 712) latches.
+  CHECK(switchFramePeriod(hw, 11904u, true, bootPrefetch, true).ok);
+  {
+    const SavedTiming stretched = readTiming(hw);
+    CHECK(stretched.familyHz == 144u && stretched.hz == 0u && stretched.vtotal == 11904u && stretched.htotal == 636u);
+    const size_t storesBeforeDown = hw.stores.size();
+    const SwitchResult down = switchMode(hw, 120, true, bootPrefetch);
+    CHECK(down.ok && down.staged && down.activeHz == 120u && down.underruns == 0u);
+    CHECK(!hw.bandwidthVoteModes.empty() && hw.bandwidthVoteModes.back().second == 120u);
+    CHECK(hw.bandwidthVoteModes.back().first > storesBeforeDown);
+  }
+
+  // 4. 120 Hz family VFP stretching (60/48/30/120 Hz) restores exact ABL boot PROG_FETCH 0x001c9b09 at 2658.
+  const std::pair<uint32_t, uint32_t> steps120[] = {
+      {5316u, 60u}, {6645u, 48u}, {10632u, 30u}, {2658u, 120u},
+  };
+  for (const auto &st : steps120) {
+    const FramePeriodResult r = switchFramePeriod(hw, st.first, true, bootPrefetch, true);
+    CHECK(r.ok && r.staged && r.familyHz == 120u && r.htotal == 712u && r.activeVtotal == st.first && r.underruns == 0u);
+    CHECK(nearMhz(r.measuredMhz, st.second));
+  }
+  CHECK(hw.regs[intfReg(1, kIntfProgFetch)] == 0x001c9b09u && hw.regs[intfReg(2, kIntfProgFetch)] == 0x001c9b09u);
+
+  // 5. 90 Hz family VFP stretching (60/48/30/90 Hz).
+  CHECK(switchMode(hw, 90, true, bootPrefetch).ok);
+  const std::pair<uint32_t, uint32_t> steps90[] = {
+      {3720u, 60u}, {4650u, 48u}, {7440u, 30u}, {2480u, 90u},
+  };
+  for (const auto &st : steps90) {
+    const FramePeriodResult r = switchFramePeriod(hw, st.first, true, bootPrefetch, true);
+    CHECK(r.ok && r.staged && r.familyHz == 90u && r.htotal == 1016u && r.activeVtotal == st.first && r.underruns == 0u);
+    CHECK(nearMhz(r.measuredMhz, st.second));
+  }
+
+  // 6. Out-of-range vtotal rejected with zero stores.
+  for (uint32_t badVt : {2000u, 20000u, 70000u}) {
+    const size_t storesBefore = hw.stores.size();
+    const FramePeriodResult bad = switchFramePeriod(hw, badVt, true, bootPrefetch, true);
+    CHECK(!bad.ok && !bad.staged && hw.stores.size() == storesBefore);
+  }
+  CHECK(hw.glitches == 0 && hw.midFrameTotal == 0 && hw.refused.empty());
+}
+
 static void testArgs()
 {
   const auto args = [](std::initializer_list<std::pair<const char *, const char *>> set) {
@@ -1026,6 +1119,8 @@ static void testBandwidthCoordinationAndRollbacks()
     ModeBandwidthVoter voter;
     std::vector<uint32_t> mm0Writes;
     int mm0Rc = 0;
+    bool missRasterWindow = false;
+    bool missRasterAfterVote = false;
 
     WiredIo()
     {
@@ -1035,6 +1130,12 @@ static void testBandwidthCoordinationAndRollbacks()
       voter.mm0Ready = true;
       (void)ddr.setMode(120, false);
       ddr.votes.clear();
+    }
+
+    uintptr_t irqOff()
+    {
+      if (missRasterWindow) preemptIrqOffOnce = 100u;
+      return model::Dpu::irqOff();
     }
 
     bool voteModeBandwidth(const Mode &m, bool settle = false)
@@ -1051,7 +1152,15 @@ static void testBandwidthCoordinationAndRollbacks()
             return mm0Rc;
           },
           [](bool, const Mm0Vote &, uint32_t, int) {});
-      if (ok && votedMinFetchLineNs) minFetchLineNs = votedMinFetchLineNs;
+      if (ok) {
+        if (votedMinFetchLineNs) minFetchLineNs = votedMinFetchLineNs;
+        if (settle && missRasterAfterVote) {
+          missRasterWindow = true;
+          missRasterAfterVote = false;
+        } else if (!settle) {
+          missRasterWindow = false;
+        }
+      }
       return ok;
     }
   };
@@ -1108,15 +1217,15 @@ static void testBandwidthCoordinationAndRollbacks()
     CHECK(hw.mm0Writes.size() == writesAt144 + 2 && hw.voter.mm0SentData == encodeMm0Bcm(*m144, 4800000u, 32u).word);
   }
 
-  // 5. Pre-stage armProgDynref refusal (!staged, activeHz == 0) AND post-stage rollback (staged, activeHz == 120)
+  // 5. Pre-stage raster-window timeout (!staged, activeHz == 0) AND post-stage rollback (staged, activeHz == 120)
   // both roll DDR and MM0 back from 144 Hz to 120 Hz.
   {
     WiredIo hw;
     hw.initFromMode(*m120, kPanelPclkHz, 25u);
-    hw.regs[intfReg(1, kIntfDispVEnd)] = hw.regs[intfReg(1, kIntfDispVStart)];
+    hw.missRasterAfterVote = true;
     const SwitchResult pre = switchMode(hw, 144);
     CHECK(!pre.ok && !pre.staged && pre.activeHz == 0);
-    CHECK(hw.ddr.bw.kbps == k120 && hw.ddr.votes.back().first == k120);
+    CHECK(hw.ddr.bw.kbps == k120 && !hw.ddr.votes.empty() && hw.ddr.votes.back().first == k120);
     CHECK(hw.voter.mm0SentData == encodeMm0Bcm(*m120, 4800000u, 32u).word);
     CHECK(hw.bandwidthVoteModes.size() == 2 && hw.bandwidthVoteModes[0].second == 144 && hw.bandwidthVoteModes[1].second == 120);
     CHECK(hw.bandwidthVoteSettles.size() == 2 && hw.bandwidthVoteSettles[0] && !hw.bandwidthVoteSettles[1]);
@@ -1129,7 +1238,7 @@ static void testBandwidthCoordinationAndRollbacks()
     hw.refuseArmed = true;
     const SwitchResult post = switchMode(hw, 144);
     CHECK(!post.ok && post.staged && post.activeHz == 120);
-    CHECK(hw.ddr.bw.kbps == k120 && hw.ddr.votes.back().first == k120);
+    CHECK(hw.ddr.bw.kbps == k120 && !hw.ddr.votes.empty() && hw.ddr.votes.back().first == k120);
     CHECK(hw.voter.mm0SentData == encodeMm0Bcm(*m120, 4800000u, 32u).word);
   }
 
@@ -1141,8 +1250,53 @@ static void testBandwidthCoordinationAndRollbacks()
     hw.votedMinFetchLineNs = 3000;
     const SwitchResult ur = switchMode(hw, 144);
     CHECK(!ur.ok && ur.staged && ur.activeHz == 144 && ur.underruns != 0);
-    CHECK(hw.ddr.bw.kbps == k144 && hw.ddr.votes.back().first == k144);
+    CHECK(hw.ddr.bw.kbps == k144 && !hw.ddr.votes.empty() && hw.ddr.votes.back().first == k144);
     CHECK(hw.voter.mm0SentData == encodeMm0Bcm(*m144, 4800000u, 32u).word);
+  }
+
+  // 7. VFP-stretched 30 Hz idle (120 Hz family, vtotal = 10632, prev.hz == 0, prev.familyHz == 120):
+  //    (a) switchFramePeriod keeps DDR & MM0 at the 120 Hz horizontal family (never scaled by 30/120);
+  //    (b) failed 120(30 Hz idle) -> 144 Hz (both pre-stage and post-stage rollback) restores BOTH DDR & MM0 to 120 Hz.
+  for (bool preStageFail : {true, false}) {
+    WiredIo hw;
+    hw.initFromMode(*m120, kPanelPclkHz, 25u);
+    const FramePeriodResult vfp30 = switchFramePeriod(hw, 10632u, true, nullptr, true);
+    CHECK(vfp30.ok && vfp30.familyHz == 120u && vfp30.activeVtotal == 10632u);
+    CHECK(hw.ddr.bw.kbps == k120 && hw.bandwidthVoteModes.empty());
+    const SavedTiming st = readTiming(hw);
+    CHECK(st.hz == 0u && st.familyHz == 120u && st.vtotal == 10632u);
+    if (preStageFail) {
+      hw.missRasterAfterVote = true;
+    } else {
+      hw.refusePa = intfReg(2, kIntfProgFetch);
+      hw.refuseAfterMatches = 0;
+      hw.refuseArmed = true;
+    }
+    const SwitchResult r = switchMode(hw, 144);
+    CHECK(!r.ok && r.staged == !preStageFail);
+    CHECK(hw.ddr.bw.kbps == k120 && !hw.ddr.votes.empty() && hw.ddr.votes.back().first == k120);
+    CHECK(hw.voter.mm0SentData == encodeMm0Bcm(*m120, 4800000u, 32u).word);
+    CHECK(hw.bandwidthVoteModes.size() == 2 && hw.bandwidthVoteModes[0].second == 144 && hw.bandwidthVoteModes[1].second == 120);
+    CHECK(hw.bandwidthVoteSettles.size() == 2 && hw.bandwidthVoteSettles[0] && !hw.bandwidthVoteSettles[1]);
+  }
+
+  // 8. Post-stage rollback from stretched 144 Hz @ 30 Hz (vtotal = 11904) on failed 144 -> 120 Hz:
+  //    preserves actual hardware (activeHz = 144, activeHtotal = 636, activeVtotal = 11904, activePeriodNs = 33.35 ms)
+  //    instead of corrupting metadata with base 144 Hz (2480 / 6.94 ms) timing.
+  {
+    WiredIo hw;
+    hw.initFromMode(*m120, kPanelPclkHz, 25u);
+    CHECK(switchMode(hw, 144).ok);
+    const FramePeriodResult vfp30 = switchFramePeriod(hw, 11904u, true, nullptr, true);
+    CHECK(vfp30.ok && vfp30.familyHz == 144u && vfp30.activeVtotal == 11904u);
+    hw.refusePa = intfReg(2, kIntfProgFetch);
+    hw.refuseAfterMatches = 0;
+    hw.refuseArmed = true;
+    const SwitchResult fail = switchMode(hw, 120);
+    CHECK(!fail.ok && fail.staged);
+    CHECK(fail.activeHz == 144u && fail.activeHtotal == 636u && fail.activeVtotal == 11904u);
+    CHECK(fail.activePeriodNs == framePeriodNs(636u, 11904u));
+    CHECK(hw.ddr.bw.kbps == k144 && hw.voter.mm0SentData == encodeMm0Bcm(*m144, 4800000u, 32u).word);
   }
 }
 
@@ -1156,6 +1310,7 @@ int main()
   testBandwidthCoordinationAndRollbacks();
   testAblActiveWindowAndShortVbpPrefill();
   testLiveSiliconAblBootAndSiliconRunRegressions();
+  testFramePeriodVrr();
   std::printf(failures ? "Sm8750Dpu refresh host tests: %d failures\n" : "Sm8750Dpu refresh host tests: all passed\n", failures);
   return failures ? 1 : 0;
 }
